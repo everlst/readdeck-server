@@ -1,4 +1,4 @@
-const CACHE_NAME = 'readdeck-v2-detail-4';
+const CACHE_NAME = 'readdeck-v2-detail-5';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

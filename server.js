@@ -9,7 +9,7 @@ const multer = require('multer');
 const config = require('./lib/config');
 const settingsStore = require('./lib/settingsStore');
 const { hasResult: hasScrapeResult } = require('./lib/scrapeProtection');
-const { verifyToken, login: loginAccount } = require('./lib/auth');
+const { createToken, verifyToken, revokeToken, tokenSessionId, login: loginAccount } = require('./lib/auth');
 const resourcePaths = require('./lib/resourcePaths');
 const { createLibraryWatcher } = require('./lib/libraryWatcher');
 const { resolveLocalRelations, metadataIdentity, sourceUrlOf, subjectIdOf, hasWebScrapeResult } = require('./lib/relatedLibrary');
@@ -120,14 +120,16 @@ function authMiddleware(req, res, next) {
   const payload = verifyToken(token);
   if (!payload) return res.status(401).json({ error: 'Token expired or invalid' });
   req.user = payload;
+  req.token = token;
+  req.sessionId = tokenSessionId(token, payload);
   res.set('Vary', 'Authorization');
   res.set('Cache-Control', 'private, no-cache');
-  if (payload.mustChangePassword && !['/api/verify', '/api/account'].includes(normalizedPath)) {
+  if (payload.mustChangePassword && !['/api/verify', '/api/account', '/api/logout'].includes(normalizedPath)) {
     return res.status(403).json({ error: '请先修改默认密码', code: 'PASSWORD_CHANGE_REQUIRED' });
   }
   // 首次鉴权后再启动批量刮削，避免冷启动时影响登录体验。
   if (payload.role === 'reader') {
-    const account = ['/api/account', '/api/me', '/api/me/preferences'].includes(normalizedPath);
+    const account = ['/api/account', '/api/me', '/api/me/preferences', '/api/logout'].includes(normalizedPath);
     const progress = normalizedPath === '/api/progress' || normalizedPath.startsWith('/api/progress/');
     const downloads = normalizedPath === '/api/downloads' || normalizedPath.startsWith('/api/downloads/');
     const localScrape = req.method === 'POST' && normalizedPath === '/api/local-metadata';
@@ -150,6 +152,13 @@ function requireAdmin(req, res, next) {
   return next();
 }
 app.use(authMiddleware);
+app.get('/api/verify', (req, res) => {
+  const currentUser = req.user;
+  const account = { valid: true, ...users.publicUser(currentUser) };
+  if (currentUser.exp !== undefined || !currentUser.jti) account.token = createToken(currentUser, { jti: req.sessionId });
+  res.set('Cache-Control', 'no-store').json(account);
+});
+app.get('/api/events', connectRealtimeClient);
 app.use(['/api/users', '/api/settings', '/api/tasks'], requireAdmin);
 app.use(express.static(path.join(config.ROOT_DIR, 'public')));
 
@@ -548,7 +557,7 @@ setInterval(() => {
   }
 }, 25000).unref();
 
-app.get('/api/events', (req, res) => {
+function connectRealtimeClient(req, res) {
   res.status(200);
   res.set({
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -559,7 +568,8 @@ app.get('/api/events', (req, res) => {
   res.flushHeaders?.();
   res.write('retry: 3000\n\n');
   res.readdeckUser = req.user;
-  res.readdeckToken = req.headers.authorization?.replace('Bearer ', '') || req.query.token;
+  res.readdeckToken = req.token;
+  res.readdeckSessionId = req.sessionId;
   realtimeClients.add(res);
   writeRealtimeEvent(res, 'ready', {
     libraryVersion: getLibraryVersion(),
@@ -571,7 +581,7 @@ app.get('/api/events', (req, res) => {
   req.on('close', () => {
     realtimeClients.delete(res);
   });
-});
+}
 
 function automaticReady() {
   const settings = settingsStore.snapshot();
@@ -1640,8 +1650,15 @@ app.post('/api/login', async (req, res) => {
     res.set('Cache-Control', 'no-store').json(result);
   } catch { res.status(500).json({ error: '登录配置不可用' }); }
 });
-app.get('/api/verify', (req, res) => {
-  res.set('Cache-Control', 'no-store').json({ valid: true, ...users.publicUser(users.get(req.user.id)) });
+app.post('/api/logout', (req, res) => {
+  revokeToken(req.token);
+  for (const client of realtimeClients) {
+    if (client.readdeckSessionId === req.sessionId) {
+      client.end();
+      realtimeClients.delete(client);
+    }
+  }
+  res.set('Cache-Control', 'no-store').json({ success: true });
 });
 
 app.get('/api/server', (req, res) => res.set('Cache-Control', 'no-store').json({

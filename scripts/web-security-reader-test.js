@@ -686,6 +686,63 @@ async function testH18SessionReset401PollingAndSseReconnect() {
   }
 }
 
+async function testSessionTokenUpgradeAndLogout() {
+  const restoreApp = snapshotApp();
+  const storage = new Map([['token', 'legacy']]);
+  const requests = [];
+  const connected = [];
+  let json = async () => ({ token: 'upgraded' });
+  try {
+    await withGlobals({
+      localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
+      window: { addEventListener() {}, removeEventListener() {} },
+      systemSettings: { bind() {}, id: () => 'web-device', afterLogin: () => connected.push(app.state.token) },
+      detailPreferences: { bind() {} },
+      fetch: (url, options) => {
+        requests.push([url, options.method || 'GET', options.headers.Authorization]);
+        if (url === '/api/logout') throw new TypeError('offline');
+        return Promise.resolve({ ok: true, json });
+      },
+    }, async () => {
+      for (const name of ['loadSettings', 'bindEvents', '_setupViewportHeight', 'updateLibraryViewUI']) app[name] = () => {};
+      app.connectRealtimeEvents = () => connected.push(app.state.token);
+      await app.init();
+      assert.deepEqual(requests.pop(), ['/api/verify', 'GET', 'Bearer legacy']);
+      assert.equal(storage.get('token'), 'upgraded');
+      assert.deepEqual(connected, ['upgraded']);
+
+      storage.set('token', 'other-legacy');
+      app.state.token = 'other-legacy';
+      json = async () => ({ token: 'reconnected' });
+      await app.verifyAndReconnectRealtime('other-legacy', app.state.sessionEpoch);
+      assert.deepEqual(requests.pop(), ['/api/verify', 'GET', 'Bearer other-legacy']);
+      assert.equal(storage.get('token'), 'reconnected');
+      assert.deepEqual(connected, ['upgraded', 'reconnected']);
+
+      const readStarted = deferred(), body = deferred(), progress = deferred();
+      json = () => { readStarted.resolve(); return body.promise; };
+      const pending = app.verifyAndReconnectRealtime('reconnected', app.state.sessionEpoch);
+      await readStarted.promise;
+      app.canSaveReaderProgress = () => true;
+      app.flushReaderProgress = () => progress.promise;
+      assert.equal(app.logout(), undefined);
+      assert.equal(app.state.token, null);
+      assert.equal(storage.has('token'), false);
+      app.state.token = 'next-account';
+      storage.set('token', 'next-account');
+      body.resolve({ token: 'stale' });
+      await pending;
+      assert.equal(storage.get('token'), 'next-account');
+      assert.equal(app.state.token, 'next-account');
+      assert.deepEqual(connected, ['upgraded', 'reconnected']);
+      assert.deepEqual(requests, [['/api/verify', 'GET', 'Bearer reconnected']]);
+      progress.reject(new Error('progress offline'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(requests.at(-1), ['/api/logout', 'POST', 'Bearer reconnected']);
+    });
+  } finally { restoreApp(); }
+}
+
 async function testM12StripClickDeduplication() {
   const restoreApp = snapshotApp();
   try {
@@ -1027,7 +1084,7 @@ async function testM15ServiceWorkerStrategy() {
   vm.runInContext(swSource, context);
 
   // Activate cleans old cache name 'readdeck-v2-detail-3'
-  assert.match(swSource, /const CACHE_NAME = 'readdeck-v2-detail-4';/);
+  assert.match(swSource, /const CACHE_NAME = 'readdeck-v2-detail-5';/);
   let activateWait;
   listeners.get('activate')({ waitUntil(p) { activateWait = p; } });
   await activateWait;
@@ -1410,6 +1467,7 @@ async function main() {
   await testC4AndL4XssAndAttrEscaping();
   await testH17MidLoadExitAndLogout();
   await testH18SessionReset401PollingAndSseReconnect();
+  await testSessionTokenUpgradeAndLogout();
   await testM12StripClickDeduplication();
   await testM13FinishSwipeTimerAndTargetGuard();
   await testM14AdminForcedPasswordAndDetailPreferences();

@@ -65,6 +65,9 @@ async function main() {
     const create = await request('/api/users', admin, 'POST', { username: 'alice', password: 'alice-password', sourceIds: ['source-a'] }); assert.equal(create.status, 200, JSON.stringify(create.data));
     let alice = await login('alice', 'alice-password');
     assert.equal((await request('/api/library', alice)).status, 403);
+    assert.equal((await request('/api/logout', alice, 'POST')).status, 200, 'reader can log out before changing the initial password');
+    assert.equal((await request('/api/verify', alice)).status, 401);
+    alice = await login('alice', 'alice-password');
     const change = await request('/api/account', alice, 'PUT', { username: 'alice', currentPassword: 'alice-password', password: 'alice-new-password' }); assert.equal(change.status, 200); alice = change.data.token;
     const createdB = await request('/api/users', admin, 'POST', { username: 'bob', password: 'bob-password', sourceIds: ['source-b'] }); assert.equal(createdB.status, 200);
     let bob = await login('bob', 'bob-password'); bob = (await request('/api/account', bob, 'PUT', { username: 'bob', currentPassword: 'bob-password', password: 'bob-new-password' })).data.token;
@@ -118,10 +121,34 @@ async function main() {
     assert.equal((await request('/api/downloads/' + updatedJob.id, alice, 'DELETE')).status, 200);
     assert.equal((await request('/api/downloads/' + updatedJob.id + '/file', alice)).status, 409);
     // A reader receives only a generic library notification and an empty task list.
-    const events = await fetch(base + '/api/events', { headers: { Authorization: 'Bearer ' + alice }, signal: AbortSignal.timeout(10000) });
-    const stream = events.body.getReader(); let eventText = '';
-    while (!eventText.includes('event: ready')) { const next = await stream.read(); eventText += Buffer.from(next.value || []).toString(); }
+    async function openEvents(token) {
+      const events = await fetch(base + '/api/events', { headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(10000) });
+      assert.equal(events.status, 200);
+      return events.body.getReader();
+    }
+    async function readEvent(stream, name) {
+      let text = '';
+      while (!text.includes('event: ' + name) || !text.endsWith('\n\n')) {
+        const next = await stream.read();
+        assert.equal(next.done, false, 'stream closed before ' + name);
+        text += Buffer.from(next.value).toString();
+      }
+      return text;
+    }
+    const stream = await openEvents(alice);
+    const eventText = await readEvent(stream, 'ready');
     assert.ok(!eventText.includes('resource-b')); assert.match(eventText, /"tasks":\[\]/);
+    const otherDevice = await login('alice', 'alice-new-password');
+    const otherStream = await openEvents(otherDevice);
+    await readEvent(otherStream, 'ready');
+    const loggedOut = await request('/api/logout', otherDevice, 'POST');
+    assert.deepEqual(loggedOut.data, { success: true });
+    assert.equal(loggedOut.response.headers.get('cache-control'), 'no-store');
+    assert.equal((await otherStream.read()).done, true);
+    assert.equal((await request('/api/verify', otherDevice)).status, 401);
+    const preferences = await request('/api/me/preferences', alice);
+    assert.equal((await request('/api/me/preferences', alice, 'PUT', preferences.data)).status, 200);
+    await readEvent(stream, 'preferences_changed');
     assert.equal((await request('/api/users/admin', admin, 'PUT', { enabled: false })).status, 409);
     const revoke = await request('/api/users/' + create.data.id, admin, 'PUT', { sourceIds: [] }); assert.equal(revoke.status, 200);
     assert.equal((await stream.read()).done, true, '授权变更应立即关闭旧事件流');

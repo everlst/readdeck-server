@@ -192,28 +192,32 @@ const app = {
         }, delay);
     },
 
+    adoptVerifiedToken(account) {
+        if (typeof account?.token !== 'string' || !account.token) return;
+        this.state.token = account.token;
+        try { localStorage.setItem('token', account.token); } catch { /* Current tab can still use the upgraded token. */ }
+    },
+
     async verifyAndReconnectRealtime(expectedToken, expectedEpoch) {
-        if (!this.state.token
-            || this.state.token !== expectedToken
-            || (this.state.sessionEpoch || 0) !== expectedEpoch) {
-            return;
-        }
+        const sameSession = () => this.state.token === expectedToken && (this.state.sessionEpoch || 0) === expectedEpoch;
+        if (!expectedToken || !sameSession()) return;
         if (typeof fetch === 'function') {
             try {
                 const res = await fetch('/api/verify', {
                     headers: { 'Authorization': `Bearer ${expectedToken}` },
                 });
-                if (this.state.token !== expectedToken || (this.state.sessionEpoch || 0) !== expectedEpoch) {
-                    return;
-                }
+                if (!sameSession()) return;
                 if (res && res.status === 401) {
                     this.resetSessionState();
                     return;
                 }
-            } catch (e) {
-                if (this.state.token !== expectedToken || (this.state.sessionEpoch || 0) !== expectedEpoch) {
-                    return;
+                if (res && res.ok) {
+                    const data = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+                    if (!sameSession()) return;
+                    this.adoptVerifiedToken(data);
                 }
+            } catch (e) {
+                if (!sameSession()) return;
             }
         }
         this.connectRealtimeEvents({ preserveBackoff: true });
@@ -399,6 +403,7 @@ const app = {
 
         // 尝试自动登录
         const saved = localStorage.getItem('token');
+        let expectedEpoch = this.state.sessionEpoch;
         if (saved) {
             try {
                 const res = await fetch('/api/verify', {
@@ -406,15 +411,18 @@ const app = {
                 });
                 if (res.ok) {
                     const account = await res.json();
+                    if (this.state.sessionEpoch !== expectedEpoch) return;
                     this.state.sessionEpoch = (this.state.sessionEpoch || 0) + 1;
+                    expectedEpoch = this.state.sessionEpoch;
                     this.state.token = saved;
+                    this.adoptVerifiedToken(account);
                     this.clearLoginPasswordInput();
                     await systemSettings.afterLogin(account);
                     return;
                 }
             } catch (e) {}
         }
-        this.showPage('login-page');
+        if (this.state.sessionEpoch === expectedEpoch) this.showPage('login-page');
     },
 
     clearLoginPasswordInput() {
@@ -626,9 +634,11 @@ const app = {
     },
 
     logout() {
+        const logoutToken = this.state.token;
         this._readerLoadToken = (this._readerLoadToken || 0) + 1;
+        let flush;
         if (this.canSaveReaderProgress()) {
-            this.flushReaderProgress();
+            try { flush = this.flushReaderProgress(); } catch (e) {}
         } else {
             this.cancelPendingReaderProgress();
         }
@@ -636,6 +646,12 @@ const app = {
         this.state.readerProgressRestored = false;
         this.state.readerUserMoved = false;
         this.resetSessionState();
+        const flushed = Promise.resolve(flush).catch(() => {});
+        if (logoutToken && typeof fetch === 'function') {
+            flushed.then(() => fetch('/api/logout', {
+                method: 'POST', headers: { Authorization: 'Bearer ' + logoutToken },
+            })).catch(() => {});
+        }
     },
 
     // ─── Viewport Height Fix (iPadOS / iOS Safari) ───

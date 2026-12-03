@@ -3,6 +3,7 @@ const fs = require('fs/promises');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
 const { once } = require('events');
 const { fixtureSource } = require('./settings-fixture');
@@ -11,6 +12,69 @@ async function until(check, message, timeout = 12000) {
   const start = Date.now();
   while (Date.now() - start < timeout) { if (await check()) return; await delay(80); }
   throw new Error(message);
+}
+
+function legacyToken(current, signingKey, fields) {
+  const [header, body] = current.split('.');
+  const { sub, version, iat } = JSON.parse(Buffer.from(body, 'base64url'));
+  const legacy = Buffer.from(JSON.stringify({ sub, version, iat, ...fields })).toString('base64url');
+  const unsigned = header + '.' + legacy;
+  return unsigned + '.' + crypto.createHmac('sha256', signingKey).update(unsigned).digest('base64url');
+}
+
+async function testSessionTokens(auth, signingKey, configDir, token) {
+  const file = path.join(configDir, 'revoked-tokens.json');
+  const claims = auth.verifyToken(token);
+  assert(claims);
+  assert.equal(Object.hasOwn(claims, 'exp'), false);
+  assert.match(claims.jti, /^[0-9a-f-]{36}$/);
+  const second = auth.createToken();
+  assert.notEqual(auth.verifyToken(second).jti, claims.jti);
+  const legacy = legacyToken(token, signingKey, { exp: Date.now() + 86400000 });
+  assert(auth.verifyToken(legacy));
+  for (const exp of [Date.now() - 1, null, 'tomorrow']) {
+    assert.equal(auth.verifyToken(legacyToken(token, signingKey, { exp })), null);
+  }
+  const now = Date.now;
+  try {
+    Date.now = () => claims.iat + 3650 * 86400000;
+    assert(auth.verifyToken(token), 'long-lived session is valid ten years later');
+    assert.equal(auth.verifyToken(legacy), null);
+  } finally { Date.now = now; }
+  assert.equal(auth.revokeToken('invalid'), false);
+  await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+
+  assert.equal(auth.revokeToken(second), true);
+  assert.equal(auth.revokeToken(legacy), true);
+  assert.equal(auth.revokeToken(legacy), false);
+  const records = JSON.parse(await fs.readFile(file, 'utf8'));
+  const digest = crypto.createHash('sha256').update(legacy).digest('hex');
+  assert.deepEqual(Object.keys(records).sort(), [
+    'sha256:' + digest, 'jti:' + JSON.parse(Buffer.from(second.split('.')[1], 'base64url')).jti,
+  ].sort());
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  assert.equal(auth.verifyToken(second), null);
+  assert(auth.verifyToken(token));
+
+  // Seed the rest of a full ledger, then exercise the actual 4097th logout.
+  const record = { sub: claims.sub, version: claims.version, revokedAt: Date.now() };
+  for (let i = 0; i < 4094; i++) records['jti:fixture-' + i] = record;
+  records['jti:deleted-user'] = { ...record, sub: 'deleted-user' };
+  records['jti:old-version'] = { ...record, version: claims.version - 1 };
+  await fs.writeFile(file, JSON.stringify(records));
+  const last = auth.createToken();
+  assert.equal(auth.revokeToken(last), true);
+  const persisted = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(Object.keys(persisted).length, 4097);
+  assert.equal(Object.hasOwn(persisted, 'jti:deleted-user'), false);
+  assert.equal(Object.hasOwn(persisted, 'jti:old-version'), false);
+  execFileSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const { verifyToken } = require('./lib/auth');
+    const [active, ...revoked] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    assert(verifyToken(active));
+    for (const token of revoked) assert.equal(verifyToken(token), null);
+  `], { cwd: path.resolve(__dirname, '..'), input: JSON.stringify([token, legacy, second, last]) });
 }
 
 async function main() {
@@ -26,9 +90,6 @@ async function main() {
     const b = path.join(paths.LIBRARY_DIR, 'b');
     await fs.mkdir(path.join(a, 'nested'), { recursive: true });
     await fs.mkdir(b, { recursive: true });
-    mock = http.createServer((req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'gpt-5.4-mini' }] })); });
-    mock.listen(0, '127.0.0.1'); await once(mock, 'listening');
-    const unitBaseUrl = 'http://127.0.0.1:' + mock.address().port;
     const store = require('../lib/settingsStore');
     const auth = require('../lib/auth');
     await store.initialize();
@@ -46,6 +107,10 @@ async function main() {
     const token = auth.createToken();
     assert(auth.verifyToken(token));
     assert.equal(auth.verifyToken(token + 'x'), null);
+    await testSessionTokens(auth, store.secrets().signingKey, paths.CONFIG_DIR, token);
+    mock = http.createServer((req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'gpt-5.4-mini' }] })); });
+    mock.listen(0, '127.0.0.1'); await once(mock, 'listening');
+    const unitBaseUrl = 'http://127.0.0.1:' + mock.address().port;
     const save = mutate => { const value = store.snapshot(); mutate?.(value); return store.save(value); };
     await save(s => { s.metadata.aiBaseUrl = unitBaseUrl; s.metadata.aiModel = 'gpt-5.4-mini'; });
     for (const capacity of [63, 4097]) {
@@ -180,8 +245,8 @@ async function main() {
     };
     const stop = async () => { const stopped = once(child, 'exit'); child.kill('SIGTERM'); await stopped; child = null; };
     let apiToken = '';
-    const api = async (url, method = 'GET', body) => {
-      const res = await fetch(`http://127.0.0.1:${port}${url}`, { method, headers: { 'Content-Type': 'application/json', ...(apiToken ? { Authorization: 'Bearer ' + apiToken } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const api = async (url, method = 'GET', body, token = apiToken) => {
+      const res = await fetch(`http://127.0.0.1:${port}${url}`, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
       return { status: res.status, body: await res.json() };
     };
     await start();
@@ -196,7 +261,40 @@ async function main() {
     assert.equal(response.status, 200);
     assert.equal((await api('/api/verify')).status, 401);
     apiToken = response.body.token;
+    const { signingKey } = JSON.parse(await fs.readFile(path.join(env.DATA_DIR, 'config', 'secrets.json'), 'utf8'));
+    const exp = Date.now() + 86400000;
+    for (const fields of [{ exp }, { exp, jti: crypto.randomUUID() }, {}]) {
+      const legacy = legacyToken(apiToken, signingKey, fields);
+      const verify = token => api('/api/verify', 'GET', undefined, token);
+      const upgrades = await Promise.all([verify(legacy), verify(legacy)]);
+      const sessionId = fields.jti || 'sha256:' + crypto.createHash('sha256').update(legacy).digest('hex');
+      const tokens = [legacy];
+      for (const upgraded of upgrades) {
+        assert.equal(upgraded.status, 200);
+        assert.equal(upgraded.body.valid, true);
+        const claims = JSON.parse(Buffer.from(upgraded.body.token.split('.')[1], 'base64url'));
+        assert.equal(claims.jti, sessionId);
+        assert.equal(Object.hasOwn(claims, 'exp'), false);
+        const verified = await verify(upgraded.body.token);
+        assert.equal(verified.status, 200);
+        assert.equal(Object.hasOwn(verified.body, 'token'), false);
+        tokens.push(upgraded.body.token);
+      }
+      const streams = await Promise.all(tokens.map(token => fetch(`http://127.0.0.1:${port}/api/events`, {
+        headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000),
+      })));
+      for (const stream of streams) assert.equal(stream.status, 200);
+      const logoutToken = fields.jti ? legacy : upgrades[0].body.token;
+      assert.equal((await api('/api/logout', 'POST', undefined, logoutToken)).status, 200);
+      for (const stream of streams) assert.match(await stream.text(), /event: ready/);
+      for (const token of tokens) assert.equal((await verify(token)).status, 401);
+      assert.equal((await verify(apiToken)).status, 200, 'an independent login stays active');
+    }
+    const otherDevice = (await api('/api/login', 'POST', { username: 'owner', password: 'http-password-1' })).body.token;
+    assert.deepEqual((await api('/api/logout', 'POST', undefined, otherDevice)).body, { success: true });
+    assert.equal((await api('/api/verify', 'GET', undefined, otherDevice)).status, 401);
     await stop(); await start();
+    assert.equal((await api('/api/verify', 'GET', undefined, otherDevice)).status, 401, 'logout survives restart');
     assert.equal((await api('/api/verify')).status, 200, 'persistent signing key survives restart');
     response = await api('/api/settings');
     assert.equal(response.body.libraryConfirmed, false);

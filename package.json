@@ -1,6 +1,6 @@
 {
   "name": "readdeck-server",
-  "version": "2.1.8.5",
+  "version": "2.1.8.6",
   "description": "ReadDeck private reading server and web client",
   "main": "server.js",
   "scripts": {
