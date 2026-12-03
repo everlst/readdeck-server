@@ -63,11 +63,31 @@ if (!settings.snapshot().libraryConfirmed) {
   if (skipped.length) console.log(`跳过 ${skipped.length} 个不可读目录，详见 sample-copy-report.json。`);
 }
 
-// Optional secret file is JSON: { "deepseekApiKey": "..." }. Never pass the key on the command line.
-if (process.env.READDECK_DEVICE_KEY_FILE) {
-  const credentials = JSON.parse(await fs.readFile(process.env.READDECK_DEVICE_KEY_FILE, 'utf8'));
-  await settings.save({ ...settings.snapshot(), credentials: { deepseekApiKey: credentials.deepseekApiKey } });
+async function importProviderFile(file) {
+  const provider = JSON.parse(await fs.readFile(file, 'utf8'));
+  const next = settings.snapshot();
+  if (provider.deepseekApiKey && provider.aiApiKey === undefined) {
+    const deepseekOrigin = 'https://api.deepseek.com';
+    const currentIsDeepSeek = new URL(next.metadata.aiBaseUrl).origin === deepseekOrigin;
+    const unconfigured = next.metadata.aiBaseUrl === settings.defaults().metadata.aiBaseUrl &&
+      !next.metadata.aiModel && !settings.secrets().aiApiKey;
+    const useDeepSeek = provider.aiBaseUrl === undefined ? currentIsDeepSeek || unconfigured :
+      new URL(settings.normalizeBaseUrl(provider.aiBaseUrl)).origin === deepseekOrigin;
+    if (!useDeepSeek) {
+      if (provider.bangumiToken) await settings.save({ ...next, credentials: { bangumiToken: provider.bangumiToken } });
+      return;
+    }
+    provider.aiBaseUrl = deepseekOrigin + '/v1';
+    provider.aiModel ||= (currentIsDeepSeek && next.metadata.aiModel) || 'deepseek-chat';
+    provider.aiApiKey = provider.deepseekApiKey;
+  }
+  for (const key of ['aiBaseUrl', 'aiModel', 'aiReasoningEffort']) {
+    if (provider[key] !== undefined) next.metadata[key] = provider[key];
+  }
+  next.credentials = { aiApiKey: provider.aiApiKey, bangumiToken: provider.bangumiToken };
+  await settings.save(next);
 }
+if (process.env.READDECK_DEVICE_KEY_FILE) await importProviderFile(process.env.READDECK_DEVICE_KEY_FILE);
 console.log(`管理员凭据保存在 ${accountFile}`);
 for (const addresses of Object.values(os.networkInterfaces())) {
   for (const address of addresses || []) {

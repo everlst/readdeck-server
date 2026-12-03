@@ -6,12 +6,25 @@ const detailPreferences = {
   sections() { return (this.value || this.defaults()).detailSections; },
   isDirty() { return !!this.draft && JSON.stringify(this.draft) !== this.baseline; },
   acceptDraft() { this.draft = structuredClone(this.value || this.defaults()); this.baseline = JSON.stringify(this.draft); this.conflict = false; },
+  reset() {
+    this.sequence++;
+    this.key = '';
+    this.value = null;
+    this.draft = null;
+    this.baseline = '';
+    this.supported = true;
+    this.conflict = false;
+  },
   async initialize(info, account) {
     this.sequence++;
-    this.key = 'readdeck-preferences:' + info.instanceId + ':' + account.id;
-    this.value = this.defaults(); this.draft = null;
-    this.supported = !Array.isArray(info.capabilities) || info.capabilities.includes('user-preferences');
-    try { const cached = JSON.parse(localStorage.getItem(this.key)); if (this.valid(cached)) this.value = cached; } catch { /* use defaults */ }
+    const instanceId = info?.instanceId || '';
+    const accountId = account?.id || '';
+    this.key = instanceId && accountId ? 'readdeck-preferences:' + instanceId + ':' + accountId : '';
+    this.value = this.defaults(); this.draft = null; this.baseline = ''; this.conflict = false;
+    this.supported = !Array.isArray(info?.capabilities) || info.capabilities.includes('user-preferences');
+    if (this.key) {
+      try { const cached = JSON.parse(localStorage.getItem(this.key)); if (this.valid(cached)) this.value = cached; } catch { /* use defaults */ }
+    }
     if (!this.supported) this.value = this.defaults();
     await this.load();
   },
@@ -46,7 +59,7 @@ const detailPreferences = {
     if (document.getElementById('comic-detail-page').classList.contains('active')) app.setPageScrollTop(top);
   },
   async save() {
-    if (!this.supported || !this.draft) return;
+    if (!this.key || !this.supported || !this.draft) return;
     const key = this.key, token = app.state.token;
     systemSettings.loading = true; systemSettings.updateDirty();
     try {

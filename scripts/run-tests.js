@@ -26,7 +26,10 @@ const suites = [
   "test:realtime-events",
   "test:readdeck",
   "test:local-metadata",
-  "test:detail-display"
+  "test:detail-display",
+  "test:security-hardening",
+  "test:scan-queue-hardening",
+  "test:web-security-reader"
 ];
 const failures = [];
 for (const suite of suites) {

@@ -37,11 +37,12 @@ async function start({ port = 15948 } = {}) {
     const metadata = require('../lib/metadataStore');
     const users = require('../lib/userStore');
     users.initialize();
+    const initialReaderPassword = 'reader-initial-password';
     const reader = await users.save(null, {
-      ...readerCredentials, role: 'reader', sourceIds: ['source-a'],
+      ...readerCredentials, password: initialReaderPassword, role: 'reader', sourceIds: ['source-a'],
     });
     await users.updateAccount(reader.id, {
-      currentPassword: readerCredentials.password, password: readerCredentials.password,
+      currentPassword: initialReaderPassword, password: readerCredentials.password,
       username: readerCredentials.username,
     });
 

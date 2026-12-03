@@ -2,7 +2,7 @@
 
 ## Docker
 
-根目录 `docker-compose.yml` 使用 Docker Hub 镜像 `evlst/readdeck:latest`，支持 `linux/amd64` 与 `linux/arm64`。执行 `docker compose pull` 后运行 `docker compose up -d` 即可部署；如需固定版本，可将镜像标签改为 `2.1.8.2`。默认映射 `13090:13000`。可根据 NAS 目录修改挂载左侧路径，容器内保持 `/app/library`、`/app/data`。
+根目录 `docker-compose.yml` 使用 Docker Hub 镜像 `evlst/readdeck:latest`，支持 `linux/amd64` 与 `linux/arm64`。执行 `docker compose pull` 后运行 `docker compose up -d` 即可部署；如需固定版本，可将镜像标签改为 `2.1.8.5`。默认映射 `13090:13000`。可根据 NAS 目录修改挂载左侧路径，容器内保持 `/app/library`、`/app/data`。
 
 ```yaml
 volumes:

@@ -56,6 +56,8 @@ const app = {
         scanSnapshotCommittedTaskId: 0,
         realtimeSource: null,
         realtimeConnected: false,
+        realtimeReconnectTimer: null,
+        realtimeReconnectAttempts: 0,
         realtimeLibraryTimer: null,
         realtimeDetailTimer: null,
         realtimeRefreshInFlight: false,
@@ -65,6 +67,12 @@ const app = {
         comicsAppliedSequence: 0,
         searchRefreshSequence: 0,
         searchAppliedSequence: 0,
+        comicDetailSequence: 0,
+        volumeDetailSequence: 0,
+        sessionEpoch: 0,
+        readerLoaded: false,
+        readerProgressRestored: false,
+        readerUserMoved: false,
         listNeedsRender: false,
         coverCacheBust: {},
         imageZoomScale: 1,
@@ -81,6 +89,8 @@ const app = {
 
     authFetch(url, opts = {}) {
         const requestToken = this.state.token;
+        const requestUserId = this.state.userId;
+        const requestEpoch = this.state.sessionEpoch || 0;
         let pendingKey, pendingId;
         if (url.startsWith('/api/progress/') && opts.method === 'PUT') {
             const body = JSON.parse(opts.body);
@@ -90,25 +100,27 @@ const app = {
                 Object.assign(body, { readAt: new Date(Date.now() + (this.serverOffset || 0)).toISOString(), deviceId: this.deviceId, sequence });
             }
             opts.body = JSON.stringify(body);
-            pendingKey = 'readdeck-progress-' + this.state.userId;
-            pendingId = JSON.stringify([url, body.resourceId || '', body.chapterUuid]);
-            const pending = JSON.parse(localStorage.getItem(pendingKey) || '{}');
-            pending[pendingId] = { url, body }; localStorage.setItem(pendingKey, JSON.stringify(pending));
+            if (requestUserId) {
+                pendingKey = 'readdeck-progress-' + requestUserId;
+                pendingId = JSON.stringify([url, body.resourceId || '', body.chapterUuid]);
+                const pending = JSON.parse(localStorage.getItem(pendingKey) || '{}');
+                pending[pendingId] = { url, body }; localStorage.setItem(pendingKey, JSON.stringify(pending));
+            }
         }
         opts.headers = { ...this.getHeaders(), ...(opts.headers || {}) };
         // 对于 FormData 不要设置 Content-Type
         if (opts.body instanceof FormData) delete opts.headers['Content-Type'];
         return fetch(url, opts).then(res => {
             if (res.status === 401) {
-                if (this.state.token === requestToken) {
-                    this.disconnectRealtimeEvents();
-                    this.state.token = null;
-                    localStorage.removeItem('token');
-                    this.showPage('login-page');
+                if (this.state.token === requestToken && (this.state.sessionEpoch || 0) === requestEpoch) {
+                    this.resetSessionState();
                 }
                 throw new Error('Unauthorized');
             }
-            if (pendingKey && res.ok) {
+            if (pendingKey && res.ok
+                && this.state.userId === requestUserId
+                && this.state.token === requestToken
+                && (this.state.sessionEpoch || 0) === requestEpoch) {
                 const pending = JSON.parse(localStorage.getItem(pendingKey) || '{}');
                 if (JSON.stringify(pending[pendingId]?.body) === opts.body) delete pending[pendingId];
                 localStorage.setItem(pendingKey, JSON.stringify(pending));
@@ -122,9 +134,10 @@ const app = {
         if (!this.state.token) return url;
 
         try {
-            const parsed = new URL(url, window.location.origin);
+            const origin = (typeof window !== 'undefined' && window.location?.origin) || 'http://localhost';
+            const parsed = new URL(url, origin);
             const isLocalApiAsset =
-                parsed.origin === window.location.origin &&
+                parsed.origin === origin &&
                 parsed.pathname.startsWith('/api/');
             if (!isLocalApiAsset) return url;
 
@@ -146,17 +159,64 @@ const app = {
         return `${url}${sep}_=${Date.now()}`;
     },
 
-    disconnectRealtimeEvents() {
-        if (this.state.realtimeSource) this.state.realtimeSource.close();
+    disconnectRealtimeEvents(options = {}) {
+        if (this.state.realtimeSource) {
+            try { this.state.realtimeSource.close(); } catch (e) {}
+        }
         this.state.realtimeSource = null;
         this.state.realtimeConnected = false;
+        if (this.state.realtimeReconnectTimer) clearTimeout(this.state.realtimeReconnectTimer);
         if (this.state.realtimeLibraryTimer) clearTimeout(this.state.realtimeLibraryTimer);
         if (this.state.realtimeDetailTimer) clearTimeout(this.state.realtimeDetailTimer);
         if (this.state.realtimeStatusHideTimer) clearTimeout(this.state.realtimeStatusHideTimer);
+        this.state.realtimeReconnectTimer = null;
         this.state.realtimeLibraryTimer = null;
         this.state.realtimeDetailTimer = null;
         this.state.realtimeStatusHideTimer = null;
         this.state.realtimeRefreshPending = false;
+        if (options.preserveBackoff !== true) {
+            this.state.realtimeReconnectAttempts = 0;
+        }
+    },
+
+    scheduleRealtimeReconnect() {
+        if (!this.state.token || this.state.realtimeReconnectTimer) return;
+        const attempt = Math.max(0, Number(this.state.realtimeReconnectAttempts || 0));
+        const delay = Math.min(30000, 2000 * Math.pow(2, attempt));
+        const expectedToken = this.state.token;
+        const expectedEpoch = this.state.sessionEpoch || 0;
+        this.state.realtimeReconnectAttempts = attempt + 1;
+        this.state.realtimeReconnectTimer = setTimeout(() => {
+            this.state.realtimeReconnectTimer = null;
+            this.verifyAndReconnectRealtime(expectedToken, expectedEpoch);
+        }, delay);
+    },
+
+    async verifyAndReconnectRealtime(expectedToken, expectedEpoch) {
+        if (!this.state.token
+            || this.state.token !== expectedToken
+            || (this.state.sessionEpoch || 0) !== expectedEpoch) {
+            return;
+        }
+        if (typeof fetch === 'function') {
+            try {
+                const res = await fetch('/api/verify', {
+                    headers: { 'Authorization': `Bearer ${expectedToken}` },
+                });
+                if (this.state.token !== expectedToken || (this.state.sessionEpoch || 0) !== expectedEpoch) {
+                    return;
+                }
+                if (res && res.status === 401) {
+                    this.resetSessionState();
+                    return;
+                }
+            } catch (e) {
+                if (this.state.token !== expectedToken || (this.state.sessionEpoch || 0) !== expectedEpoch) {
+                    return;
+                }
+            }
+        }
+        this.connectRealtimeEvents({ preserveBackoff: true });
     },
 
     stopTaskPolling() {
@@ -165,8 +225,8 @@ const app = {
         this.state.taskPollGeneration += 1;
     },
 
-    connectRealtimeEvents() {
-        this.disconnectRealtimeEvents();
+    connectRealtimeEvents(options = {}) {
+        this.disconnectRealtimeEvents({ preserveBackoff: options.preserveBackoff === true });
         if (!this.state.token || typeof EventSource === 'undefined') return false;
 
         const source = new EventSource(`/api/events?token=${encodeURIComponent(this.state.token)}`);
@@ -177,6 +237,11 @@ const app = {
         source.addEventListener('open', () => {
             if (this.state.realtimeSource !== source) return;
             this.state.realtimeConnected = true;
+            this.state.realtimeReconnectAttempts = 0;
+            if (this.state.realtimeReconnectTimer) {
+                clearTimeout(this.state.realtimeReconnectTimer);
+                this.state.realtimeReconnectTimer = null;
+            }
             this.stopTaskPolling();
             if (typeof detailPreferences !== 'undefined') detailPreferences.load();
         });
@@ -201,6 +266,14 @@ const app = {
             if (this.state.token && !this.state.taskPollTimer) {
                 this.startTaskPolling({ idleLimit: 24, activeOnly: true });
             }
+            const closedState = Number.isInteger(EventSource.CLOSED) ? EventSource.CLOSED : 2;
+            if (source.readyState === closedState) {
+                try { source.close(); } catch (e) {}
+                this.state.realtimeSource = null;
+                if (this.state.token) {
+                    this.scheduleRealtimeReconnect();
+                }
+            }
         });
         return true;
     },
@@ -216,7 +289,7 @@ const app = {
 
     handleRealtimeLibraryEvent(event) {
         if (!event) return;
-        if (event.reason === 'derived_indexes_written') {
+        if (event.reason === 'derived_indexes_written' || event.reason === 'library_changed') {
             this.scheduleRealtimeLibraryRefresh();
         }
         const seriesId = event.payload?.seriesId;
@@ -226,7 +299,9 @@ const app = {
         if (this.state.realtimeDetailTimer) clearTimeout(this.state.realtimeDetailTimer);
         this.state.realtimeDetailTimer = setTimeout(() => {
             this.state.realtimeDetailTimer = null;
-            this.showComicDetail(seriesId, { skipPreferredVersion: true });
+            const stillActive = document.getElementById('comic-detail-page')?.classList.contains('active');
+            if (!stillActive || this.state.currentComic?.comic?.id !== seriesId) return;
+            this.showComicDetail(seriesId, { skipPreferredVersion: true, backgroundRefresh: true });
         }, 250);
     },
 
@@ -331,7 +406,9 @@ const app = {
                 });
                 if (res.ok) {
                     const account = await res.json();
+                    this.state.sessionEpoch = (this.state.sessionEpoch || 0) + 1;
                     this.state.token = saved;
+                    this.clearLoginPasswordInput();
                     await systemSettings.afterLogin(account);
                     return;
                 }
@@ -340,15 +417,86 @@ const app = {
         this.showPage('login-page');
     },
 
+    clearLoginPasswordInput() {
+        if (typeof document === 'undefined') return;
+        for (const id of ['login-pass', 'login-password']) {
+            const input = document.getElementById(id);
+            if (input) input.value = '';
+        }
+    },
+
+    clearSessionDom() {
+        if (typeof document === 'undefined') return;
+        const clearHtmlIds = [
+            'comic-grid', 'tag-filter-bar', 'category-tabs', 'search-status',
+            'metadata-sections', 'entity-sections', 'group-tabs', 'chapter-list',
+            'entity-detail-content', 'volume-detail-version-list',
+            'volume-detail-chapter-list', 'volume-detail-book-info-content',
+            'novel-toc-list', 'edit-cover-resource', 'system-settings-content',
+            'system-settings-nav',
+        ];
+        for (const id of clearHtmlIds) {
+            const el = document.getElementById(id);
+            if (el) el.innerHTML = '';
+        }
+        const clearTextIds = [
+            'comic-title', 'comic-author', 'comic-status', 'comic-updated',
+            'comic-brief', 'continue-chapter', 'entity-detail-title',
+            'volume-detail-title', 'volume-detail-date', 'volume-detail-pages',
+            'volume-detail-type', 'volume-detail-summary', 'reader-title',
+            'page-indicator', 'edit-save-status',
+        ];
+        for (const id of clearTextIds) {
+            const el = document.getElementById(id);
+            if (el) el.textContent = '';
+        }
+        const clearImgIds = ['comic-cover', 'volume-detail-cover', 'image-lightbox-img', 'edit-cover-preview'];
+        for (const id of clearImgIds) {
+            const img = document.getElementById(id);
+            if (img) {
+                img.removeAttribute?.('src');
+                img.src = '';
+            }
+        }
+        const hideIds = [
+            'task-status', 'search-bar', 'search-clear-btn', 'search-status',
+            'tag-filter-bar', 'continue-reading-bar', 'volume-bgm-link',
+            'volume-detail-summary-section', 'volume-detail-versions-section',
+            'volume-detail-chapters-section', 'volume-detail-book-info',
+        ];
+        for (const id of hideIds) {
+            const el = document.getElementById(id);
+            if (el?.style) el.style.display = 'none';
+        }
+        const searchInput = document.getElementById('search-input');
+        if (searchInput) searchInput.value = '';
+        const searchToggle = document.getElementById('search-toggle-btn');
+        searchToggle?.classList?.remove?.('active');
+        const chapterSection = document.getElementById('chapter-section');
+        if (chapterSection) chapterSection.hidden = true;
+        const bgmLink = document.getElementById('volume-bgm-link');
+        if (bgmLink) bgmLink.href = '#';
+        if (typeof document.querySelectorAll === 'function') {
+            document.querySelectorAll('.slide-page .image-container').forEach(container => {
+                container.innerHTML = '';
+            });
+        }
+        document.body?.classList?.remove('reader-account');
+    },
+
     // ─── Login / Logout ───
     async login() {
+        if (this._loginInFlight) return;
         const user = document.getElementById('login-user').value.trim();
         const pass = document.getElementById('login-pass').value;
         const errEl = document.getElementById('login-error');
+        const loginBtn = document.getElementById('login-btn');
         errEl.textContent = '';
 
         if (!user || !pass) { errEl.textContent = '请填写用户名和密码'; return; }
 
+        this._loginInFlight = true;
+        if (loginBtn) loginBtn.disabled = true;
         try {
             const res = await fetch('/api/login', {
                 method: 'POST',
@@ -358,21 +506,34 @@ const app = {
             const data = await res.json();
             if (!res.ok) { errEl.textContent = data.error || '登录失败'; return; }
 
+            this.state.sessionEpoch = (this.state.sessionEpoch || 0) + 1;
             this.state.token = data.token;
             localStorage.setItem('token', data.token);
+            this.clearLoginPasswordInput();
             await systemSettings.afterLogin(data);
         } catch (e) {
             errEl.textContent = '网络错误';
+        } finally {
+            this._loginInFlight = false;
+            if (loginBtn) loginBtn.disabled = false;
         }
     },
 
     async flushPendingProgress() {
-        if (!this.state.token || !this.state.userId) return;
-        const key = 'readdeck-progress-' + this.state.userId;
+        const token = this.state.token;
+        const userId = this.state.userId;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        if (!token || !userId) return;
+        const sameSession = () => this.state.token === token
+            && this.state.userId === userId
+            && (this.state.sessionEpoch || 0) === sessionEpoch;
+        const key = 'readdeck-progress-' + userId;
         const pending = JSON.parse(localStorage.getItem(key) || '{}');
         for (const [id, item] of Object.entries(pending)) {
+            if (!sameSession()) return;
             try {
                 const response = await this.authFetch(item.url, { method: 'PUT', body: JSON.stringify(item.body) });
+                if (!sameSession()) return;
                 if (response.ok) {
                     // Also retire entries saved with the older chapter-only queue key.
                     const latest = JSON.parse(localStorage.getItem(key) || '{}');
@@ -393,15 +554,88 @@ const app = {
         this.loadTags();
     },
 
-    logout() {
-        this.flushReaderProgress();
-        this._exitNovelMode();
-        this.state.progressCache = {}; this.state.comics = []; this.state.currentComic = null;
-        this.disconnectRealtimeEvents();
+    resetSessionState() {
+        this.state.sessionEpoch = (this.state.sessionEpoch || 0) + 1;
+        this._readerLoadToken = (this._readerLoadToken || 0) + 1;
+        this.state.readerLoaded = false;
+        this.state.readerProgressRestored = false;
+        this.state.readerUserMoved = false;
+        this.cancelPendingReaderProgress();
         this.stopTaskPolling();
+        this.disconnectRealtimeEvents();
+        if (this.state.searchTimer) {
+            clearTimeout(this.state.searchTimer);
+            this.state.searchTimer = null;
+        }
+        if (this._novelResizeTimer) {
+            clearTimeout(this._novelResizeTimer);
+            this._novelResizeTimer = null;
+        }
+        this.state.comicsRefreshSequence = (this.state.comicsRefreshSequence || 0) + 1;
+        this.state.searchRefreshSequence = (this.state.searchRefreshSequence || 0) + 1;
+        this.state.comicDetailSequence = (this.state.comicDetailSequence || 0) + 1;
+        this.state.volumeDetailSequence = (this.state.volumeDetailSequence || 0) + 1;
+
+        this._exitNovelMode();
+        this._exitStripMode();
+        this.closeEditModal();
+        this.closeConfirm();
+        this.closeImageLightbox();
+        this.closeContextMenu();
+        this.closeResourceMenu();
+        this.clearLoginPasswordInput();
+        this.clearSessionDom();
+
         this.state.token = null;
-        localStorage.removeItem('token');
-        this.showPage('login-page');
+        this.state.username = null;
+        this.state.role = null;
+        this.state.userId = null;
+        this.state.progressCache = {};
+        this.state.comics = [];
+        this.state.currentComic = null;
+        this.state.currentVolume = null;
+        this.state.currentChapter = null;
+        this.state.currentImages = [];
+        this.state.allChapters = [];
+        this.state.currentChapterIndex = -1;
+        this.state.searchVisible = false;
+        this.state.searchQuery = '';
+        this.state.searchResults = null;
+        this.state.selectedTags = [];
+        this.state.tags = [];
+        this.state.lastComicsLoadTime = 0;
+        this.state.detailExpanded = {};
+        this.state.chapterExpanded = {};
+        this.state.confirmCallback = null;
+        this._loginInFlight = false;
+
+        try {
+            if (typeof localStorage !== 'undefined') localStorage.removeItem('token');
+        } catch (e) {}
+
+        if (typeof systemSettings !== 'undefined' && typeof systemSettings.reset === 'function') {
+            systemSettings.reset();
+        }
+        if (typeof detailPreferences !== 'undefined' && typeof detailPreferences.reset === 'function') {
+            detailPreferences.reset();
+        }
+
+        if (typeof document !== 'undefined' && document.getElementById?.('login-page')) {
+            this.showPage('login-page');
+        }
+    },
+
+    logout() {
+        this._readerLoadToken = (this._readerLoadToken || 0) + 1;
+        if (this.canSaveReaderProgress()) {
+            this.flushReaderProgress();
+        } else {
+            this.cancelPendingReaderProgress();
+        }
+        this.state.readerLoaded = false;
+        this.state.readerProgressRestored = false;
+        this.state.readerUserMoved = false;
+        this.resetSessionState();
     },
 
     // ─── Viewport Height Fix (iPadOS / iOS Safari) ───
@@ -572,11 +806,14 @@ const app = {
 
     // ─── Events ───
     bindEvents() {
-        // 登录
-        document.getElementById('login-btn').addEventListener('click', () => this.login());
-        document.getElementById('login-form').addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') this.login();
-        });
+        // 登录：统一由表单 submit 处理，避免回车同时触发 keydown 与 submit 按钮 click
+        const loginForm = document.getElementById('login-form');
+        if (loginForm) {
+            loginForm.addEventListener('submit', (e) => {
+                e.preventDefault();
+                this.login();
+            });
+        }
 
         // 搜索输入框
         document.getElementById('search-input').addEventListener('input', (e) => {
@@ -686,6 +923,7 @@ const app = {
             }
             const page = parseInt(e.target.value) - 1;
             this.state.currentPage = page;
+            this.state.readerUserMoved = true;
             if (this.state.stripMode) {
                 this._cancelStripRestore();
                 const container = document.getElementById('strip-container');
@@ -1092,8 +1330,15 @@ const app = {
         window.addEventListener('resize', () => {
             this.scheduleCategoryTabsLayout();
             if (!this.state.novelMode) return;
-            const percent = this.currentNovelPositionPercent();
-            requestAnimationFrame(() => this.applyNovelLayout(percent));
+            if (this._novelResizeTimer) clearTimeout(this._novelResizeTimer);
+            this._novelResizeTimer = setTimeout(() => {
+                this._novelResizeTimer = null;
+                if (!this.state.novelMode) return;
+                const percent = this.currentNovelPositionPercent();
+                requestAnimationFrame(() => {
+                    if (this.state.novelMode) this.applyNovelLayout(percent);
+                });
+            }, 200);
         });
         window.addEventListener('orientationchange', () => {
             setTimeout(() => this.scheduleCategoryTabsLayout(), 100);
@@ -1464,10 +1709,14 @@ const app = {
 
     // ─── Tags / Tasks ───
     async loadCategories() {
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
         try {
             const previousCategory = this.state.libraryCategory;
             const res = await this.authFetch('/api/categories');
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             const categories = await res.json();
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             if (Array.isArray(categories) && categories.length > 0) {
                 this.state.libraryCategories = categories
                     .map(item => ({
@@ -1490,17 +1739,24 @@ const app = {
                 }
             }
         } catch (error) {
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             console.error('Failed to load categories:', error);
             this.updateCategoryTabs();
         }
     },
 
     async loadTags() {
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
         try {
             const res = await this.authFetch('/api/tags');
-            this.state.tags = await res.json();
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+            const tags = await res.json();
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+            this.state.tags = tags;
             this.renderTagFilter();
         } catch (error) {
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             console.error('Failed to load tags:', error);
         }
     },
@@ -1630,7 +1886,7 @@ const app = {
     },
 
     startTaskPolling(options = {}) {
-        if (this.state.role === 'reader') return;
+        if (!this.state.token || this.state.role === 'reader') return;
         if (this.state.taskPollTimer) clearInterval(this.state.taskPollTimer);
         const generation = this.state.taskPollGeneration + 1;
         this.state.taskPollGeneration = generation;
@@ -1644,12 +1900,17 @@ const app = {
         const isCurrent = () => this.state.taskPollGeneration === generation;
         const stopPolling = () => {
             if (timer) clearInterval(timer);
-            if (isCurrent() && this.state.taskPollTimer === timer) {
+            timer = null;
+            if (isCurrent() && this.state.taskPollTimer) {
                 this.state.taskPollTimer = null;
             }
         };
         const poll = async () => {
-            if (!isCurrent() || inFlight) return;
+            if (!isCurrent() || !this.state.token) {
+                stopPolling();
+                return;
+            }
+            if (inFlight) return;
             inFlight = true;
             try {
                 const res = await this.authFetch(this.withNoCache('/api/tasks'));
@@ -1718,14 +1979,18 @@ const app = {
                     setTimeout(() => { status.style.display = 'none'; }, 3500);
                 }
             } catch (error) {
-                if (isCurrent()) console.warn('Failed to poll tasks:', error);
+                if (error?.message === 'Unauthorized' || !this.state.token) {
+                    stopPolling();
+                } else if (isCurrent()) {
+                    console.warn('Failed to poll tasks:', error);
+                }
             } finally {
                 inFlight = false;
             }
         };
-        poll();
         timer = setInterval(poll, 1200);
         this.state.taskPollTimer = timer;
+        poll();
     },
 
     async refreshVisibleComicDetailAfterTask(task) {
@@ -1733,7 +1998,7 @@ const app = {
         const currentId = this.state.currentComic?.comic?.id;
         const taskSeriesId = task?.payload?.seriesId;
         if (!activeDetail || !currentId || !taskSeriesId || currentId !== taskSeriesId) return;
-        await this.showComicDetail(currentId, { skipPreferredVersion: true });
+        await this.showComicDetail(currentId, { skipPreferredVersion: true, backgroundRefresh: true });
     },
 
     // ─── Search ───
@@ -1822,6 +2087,8 @@ const app = {
         const authoritative = options.authoritative !== false;
         const requestSequence = ++this.state.searchRefreshSequence;
         const requestCategory = this.state.libraryCategory;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
 
         try {
             const res = await this.authFetch(
@@ -1829,7 +2096,8 @@ const app = {
             );
             const results = await this.readArrayResponse(res, '搜索结果');
 
-            // 如果搜索词已变，丢弃结果
+            // 如果会话或搜索词已变，丢弃结果
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             if (query !== this.state.searchQuery) return;
             if (requestCategory !== this.state.libraryCategory) return;
             if (requestSequence !== this.state.searchRefreshSequence) return;
@@ -1899,7 +2167,7 @@ const app = {
             card.setAttribute('aria-label', `打开《${comic.name || '未命名作品'}》详情`);
             card.style.viewTransitionName = this.comicViewTransitionName(comic.id);
             const img = card.querySelector('img');
-            const coverUrl = this.withAssetToken(comic.cover || '');
+            const coverUrl = this.safeImageUrl(comic.cover || '');
             img.alt = comic.name || '';
             img.loading = index < 12 ? 'eager' : 'lazy';
             img.fetchPriority = index < 6 ? 'high' : 'low';
@@ -1957,13 +2225,13 @@ const app = {
 
         const filteredResults = this.filterBySelectedTags(this.filterByLibraryCategory(results));
         if (filteredResults.length === 0) {
-            statusEl.innerHTML = `未找到与 "<strong>${this.escapeHtml(query)}</strong>" 相关的${this.categoryLabel()}`;
+            statusEl.innerHTML = `未找到与 "<strong>${this.escapeHtml(query)}</strong>" 相关的${this.escapeHtml(this.categoryLabel())}`;
             statusEl.style.display = 'flex';
             grid.innerHTML = '<div class="search-empty"><p>😕 没有匹配的结果</p><p class="search-empty-hint">试试其他关键词，支持模糊搜索</p></div>';
             return;
         }
 
-        statusEl.innerHTML = `找到 <strong>${filteredResults.length}</strong> 部相关${this.categoryLabel()}`;
+        statusEl.innerHTML = `找到 <strong>${filteredResults.length}</strong> 部相关${this.escapeHtml(this.categoryLabel())}`;
         statusEl.style.display = 'flex';
 
         const sorted = this.getSortedComics(filteredResults);
@@ -1991,21 +2259,96 @@ const app = {
 
     // 高亮匹配的文字
     highlightMatch(text, query) {
-        if (!text || !query) return this.escapeHtml(text || '');
-        const escaped = this.escapeHtml(text);
-        const queryEscaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const rawText = String(text ?? '');
+        const rawQuery = String(query ?? '');
+        if (!rawText || !rawQuery) return this.escapeHtml(rawText);
+        const queryEscaped = rawQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         try {
             const regex = new RegExp(`(${queryEscaped})`, 'gi');
-            return escaped.replace(regex, '<mark>$1</mark>');
+            let result = '';
+            let lastIndex = 0;
+            let match;
+            while ((match = regex.exec(rawText)) !== null) {
+                if (match.index > lastIndex) {
+                    result += this.escapeHtml(rawText.slice(lastIndex, match.index));
+                }
+                result += `<mark>${this.escapeHtml(match[0])}</mark>`;
+                lastIndex = regex.lastIndex;
+                if (match[0].length === 0) break;
+            }
+            if (lastIndex < rawText.length) {
+                result += this.escapeHtml(rawText.slice(lastIndex));
+            }
+            return result;
         } catch (e) {
-            return escaped;
+            return this.escapeHtml(rawText);
         }
     },
 
     escapeHtml(str) {
-        const div = document.createElement('div');
-        div.textContent = str;
-        return div.innerHTML;
+        return String(str ?? '').replace(/[&<>"']/g, ch => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;',
+        }[ch]));
+    },
+
+    escapeHtmlAttr(str) {
+        return this.escapeHtml(str);
+    },
+
+    escapeJsSingleQuote(str) {
+        return this.escapeHtml(
+            String(str ?? '')
+                .replace(/\\/g, '\\\\')
+                .replace(/'/g, "\\'")
+                .replace(/\r/g, '\\r')
+                .replace(/\n/g, '\\n')
+                .replace(/\u2028/g, '\\u2028')
+                .replace(/\u2029/g, '\\u2029')
+        );
+    },
+
+    safeImageUrl(url) {
+        const raw = String(url ?? '').trim();
+        if (!raw || /[\u0000-\u001F\u007F]/.test(raw)) return '';
+        if (raw.startsWith('/')) {
+            if (raw.startsWith('//') || raw.startsWith('/\\')) return '';
+            return this.withAssetToken(raw);
+        }
+        try {
+            const parsed = new URL(raw);
+            if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return '';
+            return this.withAssetToken(parsed.href);
+        } catch (e) {
+            return '';
+        }
+    },
+
+    safeHrefUrl(url, options = {}) {
+        const raw = String(url ?? '').trim();
+        if (!raw || /[\u0000-\u001F\u007F]/.test(raw)) return '';
+        if (options.allowHash && raw === '#') return '#';
+        if (raw.startsWith('/')) {
+            if (raw.startsWith('//') || raw.startsWith('/\\')) return '';
+            return raw;
+        }
+        try {
+            const parsed = new URL(raw);
+            if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return '';
+            return parsed.href;
+        } catch (e) {
+            return '';
+        }
+    },
+
+    isResponseOk(res) {
+        if (!res) return false;
+        if (typeof res.ok === 'boolean') return res.ok;
+        if (typeof res.status === 'number') return res.status >= 200 && res.status < 300;
+        return true;
     },
 
     // ─── UI Toggle ───
@@ -2066,21 +2409,32 @@ const app = {
 
     async loadComics() {
         const requestSequence = ++this.state.comicsRefreshSequence;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
         try {
             const res = await this.authFetch('/api/comics');
             const incoming = await this.readArrayResponse(res, '书库');
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             const applied = this.applyComicsSnapshot(incoming, requestSequence, true);
             if (!applied.applied) return;
             this.state.lastComicsLoadTime = Date.now();
             // 加载全部进度缓存
             try {
                 const pRes = await this.authFetch('/api/progress');
-                this.state.progressCache = await pRes.json();
+                if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+                if (requestSequence !== this.state.comicsRefreshSequence) return;
+                const progress = await pRes.json();
+                if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+                if (requestSequence !== this.state.comicsRefreshSequence) return;
+                this.state.progressCache = progress;
             } catch (e) {}
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+            if (requestSequence !== this.state.comicsRefreshSequence) return;
             this.renderTagFilter();
             this.renderComicList();
             await this.resumeTaskPollingIfNeeded();
         } catch (error) {
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             console.error('Failed to load comics:', error);
         }
     },
@@ -2090,17 +2444,26 @@ const app = {
         if (btn.classList.contains('refreshing')) return; // 防止重复点击
         btn.classList.add('refreshing');
         const requestSequence = ++this.state.comicsRefreshSequence;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
         try {
             const res = await this.authFetch(this.withNoCache('/api/comics?refresh=1'));
             const incoming = await this.readArrayResponse(res, '书库');
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             const applied = this.applyComicsSnapshot(incoming, requestSequence, true);
             if (!applied.applied) return;
             await this.loadTags();
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+            if (requestSequence !== this.state.comicsRefreshSequence) return;
             this.state.lastComicsLoadTime = Date.now();
             try {
                 const pRes = await this.authFetch('/api/progress');
-                this.state.progressCache = await pRes.json();
+                if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+                const progress = await pRes.json();
+                if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
+                this.state.progressCache = progress;
             } catch (e) {}
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             this.renderTagFilter();
             // 如果当前有搜索，重新执行搜索
             if (this.state.searchResults !== null && this.state.searchQuery) {
@@ -2109,6 +2472,7 @@ const app = {
                 this.renderComicList();
             }
         } catch (error) {
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) return;
             console.error('Failed to refresh comics:', error);
         } finally {
             // 最少旋转 600ms 保证视觉反馈
@@ -2119,9 +2483,14 @@ const app = {
     async refreshComicsIncremental(options = {}) {
         const authoritative = options.authoritative !== false;
         const requestSequence = ++this.state.comicsRefreshSequence;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
         try {
             const res = await this.authFetch(this.withNoCache('/api/comics?cache=0'));
             const incoming = await this.readArrayResponse(res, '书库');
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) {
+                return { success: true, applied: false, changed: false };
+            }
             const applied = this.applyComicsSnapshot(incoming, requestSequence, authoritative);
             if (!applied.applied) return { success: true, ...applied };
             this.state.lastComicsLoadTime = Date.now();
@@ -2136,6 +2505,9 @@ const app = {
             }
             return { success: true, ...applied };
         } catch (error) {
+            if ((this.state.sessionEpoch || 0) !== sessionEpoch || this.state.token !== token) {
+                return { success: false, applied: false, changed: false };
+            }
             console.error('Failed to refresh comics incrementally:', error);
             return { success: false, applied: false, changed: false };
         }
@@ -2237,7 +2609,7 @@ const app = {
 
         const subjectId = Number(current.bangumiSubjectId || 0);
         const metadataKey = String(current.metadataKey || '');
-        const cover = this.withAssetToken(current.cover || '');
+        const cover = this.safeImageUrl(current.cover || '');
         if (!cover) return;
 
         let changed = false;
@@ -2272,7 +2644,7 @@ const app = {
         this.bustCoverCache(comicId);
         await this.showComicDetail(comicId);
         const preview = document.getElementById('edit-cover-preview');
-        if (preview) preview.src = this.withAssetToken(this.state.currentComic?.comic?.cover || '');
+        if (preview) preview.src = this.safeImageUrl(this.state.currentComic?.comic?.cover || '');
         this.applyOptimisticListCoverFromCurrentComic(comicId);
         this.state.listNeedsRender = true;
         await this.refreshComicsIncremental();
@@ -2287,22 +2659,46 @@ const app = {
 
     // ─── Comic Detail ───
     async showComicDetail(comicId, options = {}) {
+        const backgroundRefresh = options.backgroundRefresh === true;
+        const isDetailActive = () => document.getElementById('comic-detail-page')?.classList?.contains('active') === true;
+        if (backgroundRefresh && !isDetailActive()) return;
+        const requestSequence = ++this.state.comicDetailSequence;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
+        const isAborted = () => requestSequence !== this.state.comicDetailSequence
+            || (this.state.sessionEpoch || 0) !== sessionEpoch
+            || this.state.token !== token
+            || (backgroundRefresh && !isDetailActive());
         try {
             const res = await this.authFetch(`/api/comics/${encodeURIComponent(comicId)}`);
-            const data = await res.json();
+            if (isAborted()) return;
+            const data = await res.json().catch(() => null);
+            if (isAborted()) return;
+            if (!this.isResponseOk(res) || !data?.comic) {
+                throw new Error(data?.error || `作品详情加载失败 (${res?.status || 'unknown'})`);
+            }
 
-            data.comic.cover = this.withAssetToken(data.comic.cover || '');
-            if (this.state.currentComic?.comic?.id !== data.comic.id) { this.state.detailExpanded = {}; this.state.chapterExpanded = {}; }
-            this.state.currentComic = data;
+            data.comic.cover = this.safeImageUrl(data.comic.cover || '');
 
             // 从服务器刷新该漫画的最新阅读进度
+            let progress = null;
             try {
                 const pRes = await this.authFetch(`/api/progress/${encodeURIComponent(comicId)}`);
-                const progress = await pRes.json();
-                if (progress && (progress.lastChapterUuid || progress.lastResourceId || progress.updatedAt)) {
-                    this.state.progressCache[comicId] = progress;
+                if (isAborted()) return;
+                if (this.isResponseOk(pRes)) {
+                    progress = await pRes.json().catch(() => null);
                 }
             } catch (e) {}
+            if (isAborted()) return;
+
+            if (this.state.currentComic?.comic?.id !== data.comic.id) {
+                this.state.detailExpanded = {};
+                this.state.chapterExpanded = {};
+            }
+            this.state.currentComic = data;
+            if (progress && (progress.lastChapterUuid || progress.lastResourceId || progress.updatedAt)) {
+                this.state.progressCache[comicId] = progress;
+            }
 
             this.state.currentGroup = this.getPreferredGroupFromProgress(
                 data.groups,
@@ -2313,7 +2709,7 @@ const app = {
             document.getElementById('comic-title').textContent = data.comic.name;
             document.getElementById('comic-cover').src = data.comic.cover || '';
             document.getElementById('comic-author').textContent =
-                data.comic.author.map(a => a.name).join(', ');
+                (data.comic.author || []).map(a => a.name).join(', ');
             const statusText = data.comic.status?.display || '';
             document.getElementById('comic-status').textContent = statusText;
             document.getElementById('comic-status-row').style.display = statusText ? '' : 'none';
@@ -2324,8 +2720,11 @@ const app = {
             this.renderContinueReading();
             this.renderGroupTabs();
             this.renderChapterList();
-            this.showPage('comic-detail-page');
+            if (!backgroundRefresh) {
+                this.showPage('comic-detail-page');
+            }
         } catch (error) {
+            if (isAborted()) return;
             console.error('Failed to load comic:', error);
         }
     },
@@ -2390,13 +2789,16 @@ const app = {
         const sources = this.metadataSources(comic, bangumi);
 
         const tagHtml = tags.length
-            ? `<div class="detail-tags">${tags.map(tag => `<button onclick="app.applyDetailTag('${this.escapeAttr(tag)}')">${this.escapeHtml(tag)}</button>`).join('')}</div>`
+            ? `<div class="detail-tags">${tags.map(tag => `<button onclick="app.applyDetailTag('${this.escapeJsSingleQuote(tag)}')">${this.escapeHtml(tag)}</button>`).join('')}</div>`
             : '<p class="metadata-empty">暂无标签</p>';
         const metadataActions = `
             <div class="metadata-section-actions">
                 <button class="btn-secondary compact" onclick="app.rescrapeCurrentComic()">重新刮削</button>
                 ${comic.bangumiSubjectId ? '<button class="btn-secondary compact" onclick="app.clearBangumiData()">清除BGM刮削数据</button>' : ''}
-                ${sources.map(source => `<a class="btn-secondary compact" href="${this.escapeAttr(source.url)}" target="_blank" rel="noopener noreferrer">${this.escapeHtml(source.title)}</a>`).join('')}
+                ${sources.map(source => {
+                    const href = this.safeHrefUrl(source.url);
+                    return href ? `<a class="btn-secondary compact" href="${this.escapeHtmlAttr(href)}" target="_blank" rel="noopener noreferrer">${this.escapeHtml(source.title)}</a>` : '';
+                }).join('')}
             </div>
         `;
 
@@ -2411,13 +2813,14 @@ const app = {
                     ? (book.pageCount ? `${book.pageCount}章` : '')
                     : (book.pageCount ? `${book.pageCount}P` : '');
                 const metaText = [typeText, pageText].filter(Boolean).join(' · ');
+                const coverUrl = this.safeImageUrl(book.cover || '');
                 return `
-                    <button class="volume-cover-item logical-book-card" onclick="app.showVolumeDetail('${this.escapeAttr(comic.id)}', '${this.escapeAttr(resourceId)}')">
+                    <button class="volume-cover-item logical-book-card" onclick="app.showVolumeDetail('${this.escapeJsSingleQuote(comic.id)}', '${this.escapeJsSingleQuote(resourceId)}')">
                         <div class="logical-book-cover">
-                            <img src="${this.withAssetToken(book.cover || '')}" alt="${this.escapeHtml(book.title || '')}" onerror="this.style.display='none'">
-                            ${Number(book.versionCount || 0) > 1 ? `<em class="version-count-badge">${book.versionCount} 个版本</em>` : ''}
+                            <img src="${this.escapeHtmlAttr(coverUrl)}" alt="${this.escapeHtmlAttr(book.title || '')}" onerror="this.style.display='none'">
+                            ${Number(book.versionCount || 0) > 1 ? `<em class="version-count-badge">${Number(book.versionCount)} 个版本</em>` : ''}
                         </div>
-                        <span title="${this.escapeAttr(book.title || '')}">${this.escapeHtml(book.title || '')}</span>
+                        <span title="${this.escapeHtmlAttr(book.title || '')}">${this.escapeHtml(book.title || '')}</span>
                         <small>${this.escapeHtml(metaText)}</small>
                     </button>
                 `;
@@ -2434,20 +2837,23 @@ const app = {
 
         const entityCards = (values, kind) => values.map((entity, index) => {
             const name = this.entityName(entity);
-            return `<button type="button" class="metadata-card" onclick="app.showEntityDetail('${kind}', ${index})" aria-label="查看${this.escapeAttr(name)}详情">
-                ${this.entityImage(entity)}<span title="${this.escapeAttr(name)}">${this.escapeHtml(name)}</span>
+            return `<button type="button" class="metadata-card" onclick="app.showEntityDetail('${this.escapeJsSingleQuote(kind)}', ${Number(index)})" aria-label="查看${this.escapeHtmlAttr(name)}详情">
+                ${this.entityImage(entity)}<span title="${this.escapeHtmlAttr(name)}">${this.escapeHtml(name)}</span>
                 <small>${this.escapeHtml(this.entityRole(entity, kind))}</small></button>`;
         }).join('');
 
         const relationHtml = relations.map(relation => {
             const source = this.metadataSources(relation)[0];
-            const tag = source || relation.localSeriesId ? 'a' : 'div';
+            const href = source ? this.safeHrefUrl(source.url) : '';
+            const hasLink = Boolean(href || relation.localSeriesId);
+            const tag = hasLink ? 'a' : 'div';
+            const imageUrl = this.safeImageUrl(relation.image || '');
             return `
-            <${tag} class="relation-item ${relation.localSeriesId ? 'local' : 'remote'} ${relation.image ? 'has-image' : ''}"
-               ${source || relation.localSeriesId ? `href="${this.escapeAttr(source?.url || '#')}"` : ''}
-               ${relation.localSeriesId ? `data-local-series-id="${this.escapeAttr(relation.localSeriesId)}" onclick="if(!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){app.showComicDetail(this.dataset.localSeriesId);return false}"` : 'target="_blank" rel="noopener"'}
+            <${tag} class="relation-item ${relation.localSeriesId ? 'local' : 'remote'} ${imageUrl ? 'has-image' : ''}"
+               ${hasLink ? `href="${this.escapeHtmlAttr(href || '#')}"` : ''}
+               ${relation.localSeriesId ? `data-local-series-id="${this.escapeHtmlAttr(relation.localSeriesId)}" onclick="if(!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){app.showComicDetail(this.dataset.localSeriesId);return false}"` : (hasLink ? 'target="_blank" rel="noopener noreferrer"' : '')}
             >
-                ${relation.image ? `<img src="${this.withAssetToken(relation.image)}" alt="${this.escapeHtml(relation.name_cn || relation.name || '')}" loading="lazy">` : ''}
+                ${imageUrl ? `<img src="${this.escapeHtmlAttr(imageUrl)}" alt="${this.escapeHtmlAttr(relation.nameCn || relation.name_cn || relation.name || '')}" loading="lazy">` : ''}
                 <span>${this.escapeHtml(relation.nameCn || relation.name_cn || relation.name || '')}</span>
                 ${(relation.relationLabel ?? relation.relationType) ? `<small>${this.escapeHtml(String(relation.relationLabel ?? relation.relationType))}</small>` : ''}
                 ${relation.localSeriesId ? '<small class="relation-local-label">本地可读</small>' : ''}
@@ -2483,7 +2889,8 @@ const app = {
         return String(value);
     },
     entityImage(entity) {
-        return `<div class="entity-image ${entity.image ? '' : 'missing-image'}"><svg viewBox="0 0 48 64" aria-hidden="true"><circle cx="24" cy="22" r="10"/><path d="M7 57v-7a17 17 0 0 1 34 0v7Z"/></svg>${entity.image ? `<img src="${this.escapeAttr(this.withAssetToken(entity.image))}" alt="${this.escapeAttr(this.entityName(entity))}" loading="lazy" onerror="this.hidden=true;this.parentElement.classList.add('missing-image')">` : ''}</div>`;
+        const imageUrl = this.safeImageUrl(entity?.image || '');
+        return `<div class="entity-image ${imageUrl ? '' : 'missing-image'}"><svg viewBox="0 0 48 64" aria-hidden="true"><circle cx="24" cy="22" r="10"/><path d="M7 57v-7a17 17 0 0 1 34 0v7Z"/></svg>${imageUrl ? `<img src="${this.escapeHtmlAttr(imageUrl)}" alt="${this.escapeHtmlAttr(this.entityName(entity))}" loading="lazy" onerror="this.hidden=true;this.parentElement.classList.add('missing-image')">` : ''}</div>`;
     },
     showEntityDetail(kind, index) {
         if (!['person', 'character'].includes(kind)) return;
@@ -2494,7 +2901,10 @@ const app = {
         const sources = this.metadataSources(entity, {}, kind);
         const summary = entity.translatedSummary || entity.summary || '';
         document.getElementById('entity-detail-title').textContent = kind === 'character' ? '角色详情' : '创作人员详情';
-        document.getElementById('entity-detail-content').innerHTML = `<div class="entity-detail-hero">${this.entityImage(entity)}<div><h1>${this.escapeHtml(this.entityName(entity))}</h1><p>${this.escapeHtml(this.entityRole(entity, kind))}</p><div class="entity-source-links">${sources.map(source => `<a class="${source.title === 'Bangumi' ? 'btn-primary' : 'btn-secondary'}" href="${this.escapeAttr(source.url)}" target="_blank" rel="noopener noreferrer"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M14 3h7v7m0-7L10 14M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg>${source.title === 'Bangumi' ? '在 Bangumi 中查看' : this.escapeHtml(source.title)}</a>`).join('')}</div></div></div><section class="detail-section entity-biography"><h3>简介</h3><p>${this.escapeHtml(summary || '暂无简介')}</p>${entity.translatedSummary && entity.summary && entity.translatedSummary !== entity.summary ? `<details><summary>查看原文</summary><p>${this.escapeHtml(entity.summary)}</p></details>` : ''}</section>`;
+        document.getElementById('entity-detail-content').innerHTML = `<div class="entity-detail-hero">${this.entityImage(entity)}<div><h1>${this.escapeHtml(this.entityName(entity))}</h1><p>${this.escapeHtml(this.entityRole(entity, kind))}</p><div class="entity-source-links">${sources.map(source => {
+            const href = this.safeHrefUrl(source.url);
+            return href ? `<a class="${source.title === 'Bangumi' ? 'btn-primary' : 'btn-secondary'}" href="${this.escapeHtmlAttr(href)}" target="_blank" rel="noopener noreferrer"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M14 3h7v7m0-7L10 14M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/></svg>${source.title === 'Bangumi' ? '在 Bangumi 中查看' : this.escapeHtml(source.title)}</a>` : '';
+        }).join('')}</div></div></div><section class="detail-section entity-biography"><h3>简介</h3><p>${this.escapeHtml(summary || '暂无简介')}</p>${entity.translatedSummary && entity.summary && entity.translatedSummary !== entity.summary ? `<details><summary>查看原文</summary><p>${this.escapeHtml(entity.summary)}</p></details>` : ''}</section>`;
         this.showPage('entity-detail-page'); this.setPageScrollTop(0);
     },
     closeEntityDetail() { this.showPage('comic-detail-page'); this.setPageScrollTop(this.state.entityReturnScrollTop || 0); },
@@ -2507,20 +2917,23 @@ const app = {
             this.state.detailExpanded?.[sectionKey] ? 'is-expanded' : '',
         ].filter(Boolean).join(' ');
         return `
-            <section class="${className}" data-section-key="${sectionKey}">
+            <section class="${this.escapeHtmlAttr(className)}" data-section-key="${this.escapeHtmlAttr(sectionKey)}">
                 <div class="metadata-section-header">
-                    <h3>${title}${count ? ` <span class="metadata-count">${count}</span>` : ''}</h3>
+                    <h3>${this.escapeHtml(title)}${count ? ` <span class="metadata-count">${count}</span>` : ''}</h3>
                     <div class="metadata-section-actions">
-                        ${count > 0 ? `<button class="btn-secondary compact" type="button" data-role="toggle-section" aria-expanded="${!!this.state.detailExpanded?.[sectionKey]}" onclick="app.toggleMetadataSection('${this.escapeAttr(sectionKey)}')">${this.state.detailExpanded?.[sectionKey] ? '收起' : '展开'}</button>` : ''}
+                        ${count > 0 ? `<button class="btn-secondary compact" type="button" data-role="toggle-section" aria-expanded="${!!this.state.detailExpanded?.[sectionKey]}" onclick="app.toggleMetadataSection('${this.escapeJsSingleQuote(sectionKey)}')">${this.state.detailExpanded?.[sectionKey] ? '收起' : '展开'}</button>` : ''}
                     </div>
                 </div>
-                <div class="${listClass}">${contentHtml || `<p class="metadata-empty">${emptyText}</p>`}</div>
+                <div class="${this.escapeHtmlAttr(listClass)}">${contentHtml || `<p class="metadata-empty">${this.escapeHtml(emptyText)}</p>`}</div>
             </section>
         `;
     },
 
     toggleMetadataSection(sectionKey) {
-        const section = document.querySelector(`.metadata-section[data-section-key="${sectionKey}"]`);
+        const escapedKey = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+            ? CSS.escape(String(sectionKey))
+            : String(sectionKey).replace(/["\\]/g, '\\$&');
+        const section = document.querySelector(`.metadata-section[data-section-key="${escapedKey}"]`);
         if (!section) return;
         const expanded = section.classList.toggle('is-expanded');
         (this.state.detailExpanded ||= {})[sectionKey] = expanded;
@@ -2545,6 +2958,12 @@ const app = {
 
     // ─── Volume Detail Page ───
     async showVolumeDetail(comicId, resourceId) {
+        const requestSequence = ++this.state.volumeDetailSequence;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const token = this.state.token;
+        const isAborted = () => requestSequence !== this.state.volumeDetailSequence
+            || (this.state.sessionEpoch || 0) !== sessionEpoch
+            || this.state.token !== token;
         this.state.volumeReturnScrollTop = window.scrollY ||
             document.documentElement.scrollTop ||
             document.body.scrollTop ||
@@ -2572,14 +2991,20 @@ const app = {
             const res = await this.authFetch(
                 `/api/comics/${encodeURIComponent(comicId)}/volumes/${encodeURIComponent(resourceId)}`
             );
-            const data = await res.json();
+            if (isAborted()) return;
+            const data = await res.json().catch(() => null);
+            if (isAborted()) return;
+            if (!this.isResponseOk(res) || !data || typeof data !== 'object') {
+                throw new Error(data?.error || `单行本详情加载失败 (${res?.status || 'unknown'})`);
+            }
+            if (!this.state.currentVolume) this.state.currentVolume = { comicId, resourceId };
             Object.assign(this.state.currentVolume, data);
 
             document.getElementById('volume-detail-title').textContent =
                 data.title || data.nameCn || data.nameJa || '';
 
             const coverEl = document.getElementById('volume-detail-cover');
-            coverEl.src = data.cover ? this.withAssetToken(data.cover) : '';
+            coverEl.src = this.safeImageUrl(data.cover || '');
             coverEl.style.opacity = '';
 
             // Date row
@@ -2606,8 +3031,9 @@ const app = {
             // Keep the existing element ID while showing the actual metadata source.
             const bgmLink = document.getElementById('volume-bgm-link');
             const volumeSource = this.metadataSources(data)[0];
-            if (volumeSource) {
-                bgmLink.href = volumeSource.url;
+            const safeVolumeHref = volumeSource ? this.safeHrefUrl(volumeSource.url) : '';
+            if (volumeSource && safeVolumeHref) {
+                bgmLink.href = safeVolumeHref;
                 bgmLink.textContent = volumeSource.title;
                 bgmLink.style.display = '';
             }
@@ -2641,7 +3067,7 @@ const app = {
                     const pageCount = Math.max(0, Number(item.pageCount || 0));
                     const isEpub = data.type === 'epub';
                     return `
-                        <button class="volume-chapter-item" onclick="app.startReadingVolumeChapter(${startPage}, '${this.escapeAttr(title)}', ${pageCount})">
+                        <button class="volume-chapter-item" onclick="app.startReadingVolumeChapter(${startPage}, '${this.escapeJsSingleQuote(title)}', ${pageCount})">
                             <span class="volume-chapter-item-title">${this.escapeHtml(title)}</span>
                             <span class="volume-chapter-item-meta">${isEpub ? `第 ${startPage} 章` : `第 ${startPage} 页${pageCount ? ` · ${pageCount}P` : ''}`}</span>
                         </button>
@@ -2654,9 +3080,14 @@ const app = {
             }
             this.renderBookInformation(data);
         } catch (error) {
+            if (isAborted()) return;
             console.error('Failed to load volume detail:', error);
+            const titleEl = document.getElementById('volume-detail-title');
+            if (titleEl) titleEl.textContent = error?.message || '加载失败';
         } finally {
-            document.getElementById('volume-detail-loading').style.display = 'none';
+            if (!isAborted()) {
+                document.getElementById('volume-detail-loading').style.display = 'none';
+            }
         }
     },
 
@@ -2682,8 +3113,8 @@ const app = {
                 version.firstIndexedAt ? `添加于 ${this.formatDateTime(version.firstIndexedAt)}` : '',
             ].filter(Boolean).join(' · ');
             return `
-                <div class="book-version-row ${active ? 'active' : ''}" data-resource-id="${this.escapeAttr(version.resourceId)}">
-                    <button class="book-version-select" type="button" onclick="app.switchBookVersion('${this.escapeAttr(version.resourceId)}')">
+                <div class="book-version-row ${active ? 'active' : ''}" data-resource-id="${this.escapeHtmlAttr(version.resourceId)}">
+                    <button class="book-version-select" type="button" onclick="app.switchBookVersion('${this.escapeJsSingleQuote(version.resourceId)}')">
                         <span class="book-version-radio" aria-hidden="true"></span>
                         <span class="book-version-copy">
                             <strong>${this.escapeHtml(version.sourceAlias || version.sourceTitle || '版本')}</strong>
@@ -2692,7 +3123,7 @@ const app = {
                         </span>
                         <span class="book-version-chevron" aria-hidden="true">›</span>
                     </button>
-                    <button class="book-version-more" type="button" aria-label="版本操作" onclick="app.openBookVersionMenu(event, '${this.escapeAttr(version.resourceId)}')">•••</button>
+                    <button class="book-version-more" type="button" aria-label="版本操作" onclick="app.openBookVersionMenu(event, '${this.escapeJsSingleQuote(version.resourceId)}')">•••</button>
                 </div>
             `;
         }).join('');
@@ -2792,6 +3223,7 @@ const app = {
     },
 
     closeResourceMenu() {
+        if (typeof document === 'undefined') return;
         const menu = document.getElementById('resource-version-menu');
         if (menu) menu.classList.remove('open');
     },
@@ -2958,15 +3390,7 @@ const app = {
     },
 
     escapeAttr(str) {
-        return String(str || '')
-            .replace(/\\/g, '\\\\')
-            .replace(/'/g, "\\'")
-            .replace(/\r/g, '\\r')
-            .replace(/\n/g, '\\n')
-            .replace(/&/g, '&amp;')
-            .replace(/"/g, '&quot;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;');
+        return this.escapeHtmlAttr(str);
     },
 
     applyDetailTag(tag) {
@@ -3332,7 +3756,9 @@ const app = {
     },
 
     closeContextMenu() {
-        document.getElementById('context-menu').style.display = 'none';
+        if (typeof document === 'undefined') return;
+        const menu = document.getElementById('context-menu');
+        if (menu) menu.style.display = 'none';
     },
 
     // ─── Reader ───
@@ -3381,9 +3807,17 @@ const app = {
         if (String(chapter?.resourceType || '').toLowerCase() === 'epub') {
             return this.openNovelReader(chapter, options);
         }
+        this.state.readerLoaded = false;
+        this.state.readerProgressRestored = false;
+        this.state.readerUserMoved = false;
         const loadToken = (this._readerLoadToken || 0) + 1;
         this._readerLoadToken = loadToken;
         this._readerForceRefresh = options.forceRefresh === true;
+        if (!this.state.currentComic?.comic?.id) return;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const isStale = () => this._readerLoadToken !== loadToken
+            || (this.state.sessionEpoch || 0) !== sessionEpoch
+            || !this.state.currentComic?.comic;
         try {
             this._exitNovelMode();
             this.state.currentChapter = chapter;
@@ -3414,47 +3848,60 @@ const app = {
                 const res = await this.authFetch(
                     `/api/resources/${encodeURIComponent(chapter.resourceId)}/pages${query}`
                 );
+                if (isStale()) return;
                 const data = await res.json();
-                if (!res.ok) throw new Error(data.error || '资源打开失败');
-                if (this._readerLoadToken !== loadToken) return;
+                if (!this.isResponseOk(res)) throw new Error(data.error || '资源打开失败');
+                if (isStale()) return;
                 this.state.currentImages = data.pages.map(url => this.withAssetToken(url));
             } else {
                 const chapterDir = this.buildChapterDir(chapter);
                 const groupName = chapter.groupName;
+                const comicIdForImages = this.state.currentComic.comic.id;
 
                 const res = await this.authFetch(
-                    `/api/comics/${encodeURIComponent(this.state.currentComic.comic.id)}/${encodeURIComponent(groupName)}/${encodeURIComponent(chapterDir)}/images`
+                    `/api/comics/${encodeURIComponent(comicIdForImages)}/${encodeURIComponent(groupName)}/${encodeURIComponent(chapterDir)}/images`
                 );
+                if (isStale()) return;
                 const data = await res.json();
+                if (!this.isResponseOk(res)) throw new Error(data.error || '页面加载失败');
 
-                if (this._readerLoadToken !== loadToken) return;
+                if (isStale()) return;
                 this.state.currentImages = data.images.map(img =>
                     this.withAssetToken(
-                        `/api/comics/${encodeURIComponent(this.state.currentComic.comic.id)}/${encodeURIComponent(groupName)}/${encodeURIComponent(chapterDir)}/image/${encodeURIComponent(img)}`
+                        `/api/comics/${encodeURIComponent(comicIdForImages)}/${encodeURIComponent(groupName)}/${encodeURIComponent(chapterDir)}/image/${encodeURIComponent(img)}`
                     )
                 );
             }
-            if (this._readerLoadToken !== loadToken) return;
+            if (isStale()) return;
 
             // 恢复阅读进度（优先服务器端）
             const comicId = this.state.currentComic.comic.id;
             let savedPage = 0;
+            let progressRestored = false;
             if (Number.isInteger(options.startPage) && options.startPage >= 0) {
                 savedPage = options.startPage;
+                progressRestored = true;
             } else {
                 try {
                     const pRes = await this.authFetch(this.readerProgressUrl(comicId, chapter));
-                    const progress = await pRes.json();
-                    const position = this.resourceReadingPosition(progress, chapter);
-                    if (position) {
-                        savedPage = Math.max(0, Number(position.page || 0));
-                        if (chapter.isVolumeSubChapter && position.sourceStartPage && options.sliceResourcePages !== true) {
-                            savedPage += Math.max(0, Number(position.sourceStartPage) - 1);
+                    if (isStale()) return;
+                    if (this.isResponseOk(pRes)) {
+                        const progress = await pRes.json();
+                        if (isStale()) return;
+                        if (progress && typeof progress === 'object') {
+                            progressRestored = true;
+                            const position = this.resourceReadingPosition(progress, chapter);
+                            if (position) {
+                                savedPage = Math.max(0, Number(position.page || 0));
+                                if (chapter.isVolumeSubChapter && position.sourceStartPage && options.sliceResourcePages !== true) {
+                                    savedPage += Math.max(0, Number(position.sourceStartPage) - 1);
+                                }
+                            }
                         }
                     }
                 } catch (e) {}
             }
-            if (this._readerLoadToken !== loadToken) return;
+            if (isStale()) return;
             if (this.state.currentImages.length > 0) {
                 savedPage = Math.min(savedPage, this.state.currentImages.length - 1);
                 if (savedPage < 0) savedPage = 0;
@@ -3462,6 +3909,7 @@ const app = {
                 savedPage = 0;
             }
             this.state.currentPage = savedPage;
+            this.state.readerProgressRestored = progressRestored;
 
             document.getElementById('reader-title').textContent =
                 `${this.state.currentComic.comic.name} — ${chapter.chapterTitle}`;
@@ -3483,18 +3931,28 @@ const app = {
                     oldStrip.removeEventListener('scroll', this._stripScrollHandler);
                     this._stripScrollHandler = null;
                 }
+                if (this._stripClickHandler) {
+                    oldStrip.removeEventListener('click', this._stripClickHandler);
+                    this._stripClickHandler = null;
+                }
+                if (this._stripCancelRestoreHandler) {
+                    oldStrip.removeEventListener('wheel', this._stripCancelRestoreHandler);
+                    oldStrip.removeEventListener('touchstart', this._stripCancelRestoreHandler);
+                    this._stripCancelRestoreHandler = null;
+                }
                 oldStrip.remove();
             }
 
             // 加载当前漫画的条漫模式设置
             this.loadStripModeForComic(comicId);
 
+            this.state.readerLoaded = this.state.currentImages.length > 0;
             this.applySettings();
             this.renderPage();
             this.clearReaderStatus();
             this.preloadAdjacent();
         } catch (error) {
-            if (this._readerLoadToken !== loadToken) return;
+            if (isStale()) return;
             console.error('Failed to open reader:', error);
             this.setReaderStatus(error.message || '页面加载失败', [
                 { text: '重试', action: () => this.reloadCurrentReader() },
@@ -3538,9 +3996,28 @@ const app = {
     },
 
     async openNovelReader(chapter, options = {}) {
+        this.state.readerLoaded = false;
+        this.state.readerProgressRestored = false;
+        this.state.readerUserMoved = false;
+        this._epubInitialCfi = '';
         const loadToken = (this._readerLoadToken || 0) + 1;
         this._readerLoadToken = loadToken;
         this._readerForceRefresh = options.forceRefresh === true;
+        if (!this.state.currentComic?.comic?.id) return;
+        const sessionEpoch = this.state.sessionEpoch || 0;
+        const isStale = () => this._readerLoadToken !== loadToken
+            || (this.state.sessionEpoch || 0) !== sessionEpoch
+            || !this.state.currentComic?.comic;
+        let book = null;
+        let rendition = null;
+        const discardStaleEpub = () => {
+            if (rendition && this._epubRendition !== rendition) {
+                try { rendition.destroy?.(); } catch (e) {}
+            }
+            if (book && this._epubBook !== book) {
+                try { book.destroy?.(); } catch (e) {}
+            }
+        };
         try {
             this._exitStripMode();
             this._exitNovelMode();
@@ -3566,7 +4043,7 @@ const app = {
             const fontPrime = this.primeNovelFont();
 
             const bookUrl = this.withAssetToken(`/api/resources/${encodeURIComponent(chapter.resourceId)}/epub/file`);
-            const book = window.ePub(bookUrl, { openAs: 'epub' });
+            book = window.ePub(bookUrl, { openAs: 'epub' });
             this._epubBook = book;
             this._epubBookUrl = bookUrl;
             this._epubResourceId = chapter.resourceId;
@@ -3576,7 +4053,7 @@ const app = {
             const viewerEl = container.querySelector('#epub-viewer');
             viewerEl.innerHTML = '';
             const flow = this.state.novelReadingMode === 'scroll' ? 'scrolled-doc' : 'paginated';
-            const rendition = book.renderTo(viewerEl, {
+            rendition = book.renderTo(viewerEl, {
                 width: '100%',
                 height: '100%',
                 flow,
@@ -3600,7 +4077,7 @@ const app = {
             });
 
             rendition.on('relocated', (location) => {
-                if (this._readerLoadToken === loadToken) this.onEpubRelocated(location);
+                if (!isStale()) this.onEpubRelocated(location);
             });
 
             // Fallback click on rendition itself (some epub.js builds dispatch here)
@@ -3614,9 +4091,10 @@ const app = {
                 const mRes = await this.authFetch(
                     `/api/resources/${encodeURIComponent(chapter.resourceId)}/epub/manifest`
                 );
+                if (isStale()) { discardStaleEpub(); return; }
                 const manifest = await mRes.json();
-                if (this._readerLoadToken !== loadToken) return;
-                if (mRes.ok) {
+                if (isStale()) { discardStaleEpub(); return; }
+                if (this.isResponseOk(mRes)) {
                     this.state.currentNovel = { manifest, resourceId: chapter.resourceId };
                     const tocFlat = Array.isArray(manifest.tocFlat) ? manifest.tocFlat : [];
                     if (tocFlat.length > 0) {
@@ -3640,30 +4118,53 @@ const app = {
                     }
                 }
             } catch (e) {}
+            if (isStale()) { discardStaleEpub(); return; }
 
             // Load saved progress (CFI)
             let startTarget = null;
+            let progressRestored = false;
             try {
-                const pRes = await this.authFetch(
-                    this.readerProgressUrl(this.state.currentComic.comic.id, chapter)
-                );
-                const progress = await pRes.json();
-                if (this._readerLoadToken !== loadToken) return;
-                const cached = this.state.progressCache[this.state.currentComic.comic.id] ||= {};
-                cached.chapters = { ...cached.chapters, ...progress.chapters };
-                cached.resources = { ...cached.resources, ...progress.resources };
-                if (!options.forceStart && progress?.lastResourceId === chapter.resourceId &&
-                    progress.lastResourceType === 'epub' && progress.lastCfi) {
-                    startTarget = progress.lastCfi;
+                const comicId = this.state.currentComic?.comic?.id;
+                if (comicId) {
+                    const pRes = await this.authFetch(
+                        this.readerProgressUrl(comicId, chapter)
+                    );
+                    if (isStale()) { discardStaleEpub(); return; }
+                    if (this.isResponseOk(pRes)) {
+                        const progress = await pRes.json();
+                        if (isStale()) { discardStaleEpub(); return; }
+                        if (progress && typeof progress === 'object') {
+                            progressRestored = true;
+                            const cached = this.state.progressCache[comicId] ||= {};
+                            cached.chapters = { ...cached.chapters, ...progress.chapters };
+                            cached.resources = { ...cached.resources, ...progress.resources };
+                            if (!options.forceStart && progress?.lastResourceId === chapter.resourceId &&
+                                progress.lastResourceType === 'epub' && progress.lastCfi) {
+                                startTarget = progress.lastCfi;
+                            }
+                        }
+                    }
                 }
                 if (Number.isInteger(options.startPage) && options.startPage >= 0 && !startTarget) {
                     // EPUB 目录章节传入的是 spine 的 0 基索引。
                     startTarget = options.startPage;
+                    progressRestored = true;
+                } else if (options.forceStart) {
+                    progressRestored = true;
                 }
-            } catch (e) {}
+            } catch (e) {
+                if (Number.isInteger(options.startPage) && options.startPage >= 0 && !startTarget) {
+                    startTarget = options.startPage;
+                    progressRestored = true;
+                } else if (options.forceStart) {
+                    progressRestored = true;
+                }
+            }
+            if (isStale()) { discardStaleEpub(); return; }
+            this.state.readerProgressRestored = progressRestored;
 
             await this.waitForEpubCoreReady(book);
-            if (this._readerLoadToken !== loadToken) return;
+            if (isStale()) { discardStaleEpub(); return; }
 
             // Build TOC from book.navigation only when server TOC is unavailable.
             try {
@@ -3691,36 +4192,39 @@ const app = {
                         new Promise(resolve => setTimeout(() => resolve(null), 1200)),
                     ]) || navigation;
                 }
-                if (this._readerLoadToken !== loadToken) return;
+                if (isStale()) { discardStaleEpub(); return; }
                 walk(!this._novelTocFromManifest ? (navigation?.toc || []) : []);
                 if (!this._novelTocFromManifest && flat.length > 0) {
                     this.state.allChapters = flat;
                     this._novelTocFromBook = true;
                 }
             } catch (e) {}
+            if (isStale()) { discardStaleEpub(); return; }
 
             // Generate locations before first display so the footer is page/total, not percent.
             try {
                 await this.withTimeout(book.locations.generate(1600), 8000, 'EPUB 位置生成超时');
-                if (this._readerLoadToken !== loadToken) return;
+                if (isStale()) { discardStaleEpub(); return; }
                 this._epubLocationsReady = true;
             } catch (e) {
-                if (this._readerLoadToken !== loadToken) return;
+                if (isStale()) { discardStaleEpub(); return; }
                 this._epubLocationsReady = false;
             }
 
             if (startTarget !== null && typeof startTarget === 'number') {
                 const spineItem = book.spine.get(startTarget);
                 await this.withFontTimeout(fontPrime);
-                if (this._readerLoadToken !== loadToken) return;
+                if (isStale()) { discardStaleEpub(); return; }
                 await rendition.display(spineItem ? spineItem.href : undefined);
             } else {
                 await this.withFontTimeout(fontPrime);
-                if (this._readerLoadToken !== loadToken) return;
+                if (isStale()) { discardStaleEpub(); return; }
                 await rendition.display(startTarget || undefined);
             }
-            if (this._readerLoadToken !== loadToken) return;
+            if (isStale()) { discardStaleEpub(); return; }
             this._epubReady = true;
+            this._epubInitialCfi = this._epubLocation?.start?.cfi || (typeof startTarget === 'string' ? startTarget : '');
+            this.state.readerLoaded = true;
             this.state.uiVisible = false;
             document.getElementById('reader-ui').classList.remove('visible');
             document.getElementById('settings-panel').classList.remove('active');
@@ -3729,7 +4233,7 @@ const app = {
             this.scheduleEpubPageMapBuild();
             this.clearReaderStatus();
         } catch (error) {
-            if (this._readerLoadToken !== loadToken) return;
+            if (isStale()) { discardStaleEpub(); return; }
             console.error('Failed to open novel:', error);
             this.setReaderStatus(error.message || '\u5c0f\u8bf4\u52a0\u8f7d\u5931\u8d25', [
                 { text: '\u91cd\u8bd5', action: () => this.reloadCurrentReader() },
@@ -3831,10 +4335,13 @@ const app = {
     },
 
     withFontTimeout(promise, timeoutMs = 20000) {
+        let timer = null;
         return Promise.race([
             Promise.resolve(promise),
-            new Promise(resolve => setTimeout(resolve, timeoutMs)),
-        ]).catch(() => {});
+            new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+        ]).catch(() => {}).finally(() => {
+            if (timer !== null) clearTimeout(timer);
+        });
     },
 
     withTimeout(promise, timeoutMs = 15000, errorMessage = '操作超时') {
@@ -4206,6 +4713,7 @@ const app = {
         const candidates = this.epubHrefCandidates(raw, hit);
         if (candidates.length === 0) return false;
         this._lastEpubTapAt = Date.now();
+        this.state.readerUserMoved = true;
         this.tryDisplayEpubHrefCandidates(candidates);
         return true;
     },
@@ -4283,12 +4791,14 @@ const app = {
 
     async epubPrev() {
         if (!this._epubRendition) return;
+        this.state.readerUserMoved = true;
         await this.withFontTimeout(this.primeNovelFont());
         if (this._epubRendition) return this._epubRendition.prev();
     },
 
     async epubNext() {
         if (!this._epubRendition) return;
+        this.state.readerUserMoved = true;
         await this.withFontTimeout(this.primeNovelFont());
         if (this._epubRendition) return this._epubRendition.next();
     },
@@ -4301,6 +4811,7 @@ const app = {
     },
 
     onEpubRelocated(location) {
+        if (!this.state.novelMode || !this.state.currentComic?.comic) return;
         this._epubLocation = location;
         const percentage = Number(location?.start?.percentage || 0) * 100;
         this.state.novelScrollPercent = percentage;
@@ -4323,13 +4834,19 @@ const app = {
             if (idx >= 0) {
                 this.state.currentChapterIndex = idx;
                 this.state.currentChapter = chapters[idx];
-                document.getElementById('reader-title').textContent =
-                    `${this.state.currentComic.comic.name} \u2014 ${chapters[idx].chapterTitle}`;
+                const titleEl = document.getElementById('reader-title');
+                if (titleEl) {
+                    titleEl.textContent =
+                        `${this.state.currentComic?.comic?.name || ''} \u2014 ${chapters[idx].chapterTitle}`;
+                }
                 this._highlightTocItem(idx);
             }
         } catch (e) {}
         this.updateNovelIndicator();
-        if (!this._novelSliderDragging || this._novelSliderCommitInFlight) {
+        if (this.state.readerLoaded && location?.start?.cfi && this._epubInitialCfi && location.start.cfi !== this._epubInitialCfi) {
+            this.state.readerUserMoved = true;
+        }
+        if (this.canSaveReaderProgress() && (!this._novelSliderDragging || this._novelSliderCommitInFlight)) {
             this.saveNovelProgress();
         }
     },
@@ -4338,6 +4855,7 @@ const app = {
         const chapters = this.state.allChapters || [];
         const target = chapters[Math.max(0, Math.min(index, chapters.length - 1))];
         if (!target || !this._epubBook || !this._epubRendition) return;
+        this.state.readerUserMoved = true;
         await this.withFontTimeout(this.primeNovelFont());
         // 1) Spine index from server-parsed TOC is the most reliable path.
         try {
@@ -4436,10 +4954,12 @@ const app = {
 
     unbindLightboxResize() {
         if (!this._lightboxResizeHandler) return;
-        window.removeEventListener('resize', this._lightboxResizeHandler);
-        window.removeEventListener('orientationchange', this._lightboxResizeHandler);
-        if (window.visualViewport) {
-            window.visualViewport.removeEventListener('resize', this._lightboxResizeHandler);
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('resize', this._lightboxResizeHandler);
+            window.removeEventListener('orientationchange', this._lightboxResizeHandler);
+            if (window.visualViewport) {
+                window.visualViewport.removeEventListener('resize', this._lightboxResizeHandler);
+            }
         }
         this._lightboxResizeHandler = null;
     },
@@ -4493,8 +5013,10 @@ const app = {
 
     closeImageLightbox(event) {
         if (event && event.target && event.target.tagName === 'IMG') return;
-        const box = document.getElementById('image-lightbox');
-        if (box) box.style.display = 'none';
+        if (typeof document !== 'undefined') {
+            const box = document.getElementById('image-lightbox');
+            if (box) box.style.display = 'none';
+        }
         this._lightboxOpenAnimated = false;
         this.unbindLightboxResize();
     },
@@ -4601,9 +5123,21 @@ const app = {
         ].join('|');
     },
 
+    _cleanupActiveEpubPageMap() {
+        const cleanup = this._activeEpubPageMapCleanup;
+        this._activeEpubPageMapCleanup = null;
+        if (typeof cleanup === 'function') cleanup();
+    },
+
     invalidateEpubPageMap() {
         this._epubBookPageMap = null;
         this._epubPageMapBuildToken = (this._epubPageMapBuildToken || 0) + 1;
+        if (this._epubPageMapTimer) {
+            clearTimeout(this._epubPageMapTimer);
+            this._epubPageMapTimer = null;
+        }
+        this._epubPageMapScheduled = false;
+        this._cleanupActiveEpubPageMap();
     },
 
     scheduleEpubPageMapBuild() {
@@ -4612,7 +5146,8 @@ const app = {
         if (!key || this._epubBookPageMap?.key === key) return;
         if (this._epubPageMapScheduled) return;
         this._epubPageMapScheduled = true;
-        setTimeout(() => {
+        this._epubPageMapTimer = setTimeout(() => {
+            this._epubPageMapTimer = null;
             this._epubPageMapScheduled = false;
             this.buildEpubBookPageMap().catch(error => {
                 console.warn('Failed to build EPUB page map:', error);
@@ -4620,8 +5155,8 @@ const app = {
         }, 0);
     },
 
-    async buildEpubBookPageMap() {
-        if (!this.state.novelMode || !this._epubBookUrl || typeof window.ePub !== 'function') return;
+    async buildEpubBookPageMap(options = {}) {
+        if (!this.state.novelMode || !this._epubBookUrl || typeof window === 'undefined' || typeof window.ePub !== 'function') return;
         const key = this.getEpubPageMapKey();
         if (!key || this._epubBookPageMap?.key === key) return;
 
@@ -4631,8 +5166,20 @@ const app = {
         const height = Math.max(1, Math.round(rect?.height || viewer?.clientHeight || 0));
         if (!width || !height) return;
 
+        // 立即销毁上一次尚未完成的测绘实例，防止并发泄漏
+        this._cleanupActiveEpubPageMap();
         const token = (this._epubPageMapBuildToken || 0) + 1;
         this._epubPageMapBuildToken = token;
+        const readerToken = this._readerLoadToken;
+        const readyTimeoutMs = Math.max(10, Number(options.readyTimeoutMs || 15000));
+        const stepTimeoutMs = Math.max(10, Number(options.stepTimeoutMs || 5000));
+        const totalTimeoutMs = Math.max(10, Number(options.totalTimeoutMs || 45000));
+        const deadline = Date.now() + totalTimeoutMs;
+        const isCurrent = () => this.state.novelMode
+            && token === this._epubPageMapBuildToken
+            && readerToken === this._readerLoadToken
+            && key === this.getEpubPageMapKey();
+
         const measureHost = document.createElement('div');
         measureHost.style.cssText = [
             'position:fixed',
@@ -4649,6 +5196,85 @@ const app = {
 
         let measureBook = null;
         let measureRendition = null;
+        let cleaned = false;
+        let cancelPendingWait = null;
+        let rafId1 = null;
+        let rafId2 = null;
+        const cancelAnimationFrames = () => {
+            if (typeof cancelAnimationFrame === 'function') {
+                if (rafId1 !== null) cancelAnimationFrame(rafId1);
+                if (rafId2 !== null) cancelAnimationFrame(rafId2);
+            }
+            rafId1 = null;
+            rafId2 = null;
+        };
+        const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            if (this._activeEpubPageMapCleanup === cleanup) {
+                this._activeEpubPageMapCleanup = null;
+            }
+            cancelAnimationFrames();
+            const cancelWait = cancelPendingWait;
+            cancelPendingWait = null;
+            if (typeof cancelWait === 'function') cancelWait();
+            const r = measureRendition;
+            const b = measureBook;
+            measureRendition = null;
+            measureBook = null;
+            try { r?.destroy?.(); } catch (e) {}
+            try { b?.destroy?.(); } catch (e) {}
+            try { measureHost.remove(); } catch (e) {}
+        };
+        this._activeEpubPageMapCleanup = cleanup;
+
+        const waitWithCancelAndTimeout = (promise, maxMs, errorMessage) => new Promise((resolve, reject) => {
+            if (cleaned) { reject(new Error('EPUB 页码测绘已取消')); return; }
+            const timeoutMs = Math.max(1, Number(maxMs || stepTimeoutMs));
+            let settled = false;
+            const finish = (err, val) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (cancelPendingWait === onCancel) cancelPendingWait = null;
+                if (err) reject(err);
+                else resolve(val);
+            };
+            const onCancel = () => finish(new Error('EPUB 页码测绘已取消'));
+            cancelPendingWait = onCancel;
+            const timer = setTimeout(() => finish(new Error(errorMessage)), timeoutMs);
+            Promise.resolve(promise).then(val => finish(null, val), err => finish(err));
+        });
+
+        const waitNextFrames = (maxMs) => {
+            if (typeof requestAnimationFrame !== 'function') return Promise.resolve();
+            if (cleaned) return Promise.reject(new Error('EPUB 页码测绘已取消'));
+            const timeoutMs = Math.max(1, Math.min(stepTimeoutMs, Number(maxMs || stepTimeoutMs)));
+            return new Promise((resolve, reject) => {
+                let settled = false;
+                const finish = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    cancelAnimationFrames();
+                    if (cancelPendingWait === onCancel) cancelPendingWait = null;
+                    if (err) reject(err);
+                    else resolve();
+                };
+                const onCancel = () => finish(new Error('EPUB 页码测绘已取消'));
+                cancelPendingWait = onCancel;
+                const timer = setTimeout(() => finish(new Error('EPUB 渲染帧等待超时')), timeoutMs);
+                rafId1 = requestAnimationFrame(() => {
+                    rafId1 = null;
+                    if (settled) return;
+                    rafId2 = requestAnimationFrame(() => {
+                        rafId2 = null;
+                        finish(null);
+                    });
+                });
+            });
+        };
+
         try {
             measureBook = window.ePub(this._epubBookUrl, { openAs: 'epub' });
             measureRendition = measureBook.renderTo(measureHost, {
@@ -4673,8 +5299,12 @@ const app = {
                 } catch (e) {}
             });
 
-            await measureBook.ready;
-            if (token !== this._epubPageMapBuildToken || key !== this.getEpubPageMapKey()) return;
+            await waitWithCancelAndTimeout(
+                measureBook.ready,
+                Math.min(readyTimeoutMs, Math.max(1, deadline - Date.now())),
+                'EPUB 页码测绘初始化超时'
+            );
+            if (!isCurrent() || Date.now() >= deadline) return;
 
             const manifestChapters = this.state.currentNovel?.manifest?.chapters || [];
             const spineItems = measureBook.spine?.spineItems || [];
@@ -4682,25 +5312,35 @@ const app = {
             const totals = [];
             const hrefs = [];
             for (let i = 0; i < spineCount; i += 1) {
-                if (token !== this._epubPageMapBuildToken || key !== this.getEpubPageMapKey()) return;
+                const remainingMs = deadline - Date.now();
+                if (!isCurrent() || remainingMs <= 0) return;
                 const item = measureBook.spine?.get?.(i) || spineItems[i] || null;
                 const target = item?.href || manifestChapters[i]?.href || i;
                 try {
-                    await measureRendition.display(target);
-                    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                    const locInfo = typeof measureRendition.currentLocation === 'function'
+                    await waitWithCancelAndTimeout(
+                        measureRendition.display(target),
+                        Math.min(stepTimeoutMs, remainingMs),
+                        'EPUB 章节页码测绘超时'
+                    );
+                    const frameRemainingMs = deadline - Date.now();
+                    if (!isCurrent() || frameRemainingMs <= 0) return;
+                    await waitNextFrames(frameRemainingMs);
+                    if (!isCurrent() || Date.now() >= deadline) return;
+                    const locInfo = typeof measureRendition?.currentLocation === 'function'
                         ? measureRendition.currentLocation()
                         : null;
                     const total = Number(locInfo?.start?.displayed?.total || locInfo?.end?.displayed?.total || 1);
                     totals[i] = Math.max(1, Math.round(total));
                     hrefs[i] = item?.href || locInfo?.start?.href || manifestChapters[i]?.href || '';
                 } catch (e) {
+                    if (!isCurrent() || cleaned || Date.now() >= deadline) return;
+                    if (e?.message === 'EPUB 渲染帧等待超时') throw e;
                     totals[i] = 1;
                     hrefs[i] = item?.href || manifestChapters[i]?.href || '';
                 }
             }
 
-            if (token !== this._epubPageMapBuildToken || key !== this.getEpubPageMapKey()) return;
+            if (!isCurrent()) return;
             let totalPages = 0;
             const prefixes = totals.map(total => {
                 const prefix = totalPages;
@@ -4716,10 +5356,11 @@ const app = {
                 totalPages,
             };
             this.updateNovelIndicator();
+        } catch (error) {
+            if (cleaned || !isCurrent()) return;
+            throw error;
         } finally {
-            try { measureRendition?.destroy?.(); } catch (e) {}
-            try { measureBook?.destroy?.(); } catch (e) {}
-            measureHost.remove();
+            cleanup();
         }
     },
 
@@ -4825,6 +5466,7 @@ const app = {
 
     commitNovelSlider(value) {
         if (!this.state.novelMode || !this._epubRendition) return Promise.resolve();
+        this.state.readerUserMoved = true;
         this._novelSliderDragging = true;
         this._novelSliderCommitInFlight = true;
         this.updateNovelSliderPreview(value);
@@ -4921,6 +5563,7 @@ const app = {
 
     async goNovelPage(target) {
         if (!this._epubRendition) return;
+        this.state.readerUserMoved = true;
         if (typeof target === 'number') {
             const book = this._epubBook;
             if (book && this._epubLocationsReady && book.locations.length() > 0) {
@@ -4987,6 +5630,10 @@ const app = {
             clearTimeout(this._novelProgressTimer);
             this._novelProgressTimer = null;
         }
+        if (this._novelResizeTimer) {
+            clearTimeout(this._novelResizeTimer);
+            this._novelResizeTimer = null;
+        }
         if (this._epubRendition) {
             try { this._epubRendition.destroy(); } catch (e) {}
             this._epubRendition = null;
@@ -5002,6 +5649,7 @@ const app = {
         this.invalidateEpubPageMap();
         this._epubLocationsReady = false;
         this._epubReady = false;
+        if (typeof document === 'undefined') return;
         const container = document.getElementById('novel-container');
         if (container) container.remove();
         const viewport = document.getElementById('reader-viewport');
@@ -5937,8 +6585,10 @@ const app = {
         slider.value = page + 1;
         slider.max = total;
 
-        // 保存进度到服务器（节流）
-        this.saveProgress(page);
+        // 保存进度到服务器（节流）：仅在进度已恢复或用户主动翻页后写入
+        if (this.canSaveReaderProgress()) {
+            this.saveProgress(page);
+        }
         this.preloadAdjacent();
     },
 
@@ -5999,6 +6649,8 @@ const app = {
 
     // ─── 条漫模式 ───
     _stripScrollHandler: null,
+    _stripClickHandler: null,
+    _stripCancelRestoreHandler: null,
     _stripScrollTimer: null,
     _stripRestoreToken: 0,
     _stripRestoreTargetPage: null,
@@ -6066,19 +6718,29 @@ const app = {
             container.appendChild(bottomHint);
         }
 
-        // 点击中央区域切换 UI
-        container.addEventListener('click', (e) => {
+        // 点击中央区域切换 UI（具名监听先解绑再绑定，避免复用容器重复触发）
+        if (this._stripClickHandler) {
+            container.removeEventListener('click', this._stripClickHandler);
+        }
+        this._stripClickHandler = (e) => {
             // 不拦截章节提示按钮的点击
-            if (e.target.closest('.strip-chapter-hint')) return;
+            if (e.target?.closest?.('.strip-chapter-hint')) return;
             const y = e.clientY;
             const h = window.innerHeight;
             // 中间 1/3 区域切换 UI
             if (y > h / 3 && y < h * 2 / 3) {
                 this.toggleUI();
             }
-        });
-        container.addEventListener('wheel', () => this._cancelStripRestore(), { passive: true, once: true });
-        container.addEventListener('touchstart', () => this._cancelStripRestore(), { passive: true, once: true });
+        };
+        container.addEventListener('click', this._stripClickHandler);
+
+        if (this._stripCancelRestoreHandler) {
+            container.removeEventListener('wheel', this._stripCancelRestoreHandler);
+            container.removeEventListener('touchstart', this._stripCancelRestoreHandler);
+        }
+        this._stripCancelRestoreHandler = () => this._cancelStripRestore();
+        container.addEventListener('wheel', this._stripCancelRestoreHandler, { passive: true, once: true });
+        container.addEventListener('touchstart', this._stripCancelRestoreHandler, { passive: true, once: true });
 
         // 滚动监听 — 跟踪当前页
         if (this._stripScrollHandler) {
@@ -6099,7 +6761,9 @@ const app = {
         const savedPage = Math.min(this.state.currentPage, total - 1);
         this._restoreStripScrollPosition(container, savedPage, total);
 
-        this.saveProgress(savedPage);
+        if (this.canSaveReaderProgress()) {
+            this.saveProgress(savedPage);
+        }
     },
 
     _restoreStripScrollPosition(container, savedPage, total) {
@@ -6195,6 +6859,7 @@ const app = {
 
             if (currentPage !== this.state.currentPage) {
                 this.state.currentPage = currentPage;
+                this.state.readerUserMoved = true;
                 this._updateIndicator();
                 this.saveProgress(currentPage);
             }
@@ -6202,13 +6867,30 @@ const app = {
     },
 
     _exitStripMode() {
-        const container = document.getElementById('strip-container');
-        if (container) {
-            if (this._stripScrollHandler) {
-                container.removeEventListener('scroll', this._stripScrollHandler);
-                this._stripScrollHandler = null;
+        if (typeof document !== 'undefined') {
+            const container = document.getElementById('strip-container');
+            if (container) {
+                if (this._stripScrollHandler) {
+                    container.removeEventListener('scroll', this._stripScrollHandler);
+                    this._stripScrollHandler = null;
+                }
+                if (this._stripClickHandler) {
+                    container.removeEventListener('click', this._stripClickHandler);
+                    this._stripClickHandler = null;
+                }
+                if (this._stripCancelRestoreHandler) {
+                    container.removeEventListener('wheel', this._stripCancelRestoreHandler);
+                    container.removeEventListener('touchstart', this._stripCancelRestoreHandler);
+                    this._stripCancelRestoreHandler = null;
+                }
+                container.remove();
             }
-            container.remove();
+            const viewport = document.getElementById('reader-viewport');
+            if (viewport) viewport.classList.remove('strip-mode');
+            const slideTrack = document.getElementById('slide-track');
+            if (slideTrack) slideTrack.style.display = '';
+            const touchLayer = document.getElementById('reader-touch-layer');
+            if (touchLayer) touchLayer.style.display = '';
         }
         if (this._stripScrollTimer) {
             clearTimeout(this._stripScrollTimer);
@@ -6216,10 +6898,6 @@ const app = {
         }
         this._stripRestoreToken += 1;
         this._stripRestoreTargetPage = null;
-        const viewport = document.getElementById('reader-viewport');
-        viewport.classList.remove('strip-mode');
-        document.getElementById('slide-track').style.display = '';
-        document.getElementById('reader-touch-layer').style.display = '';
     },
 
     // 获取上一页的 page index（考虑拼页）
@@ -6286,6 +6964,11 @@ const app = {
             this.cancelReaderSwipe();
             return;
         }
+        const initialTarget = direction === 'prev' ? this._getPrevPageIndex() : this._getNextPageIndex();
+        if (initialTarget === null || initialTarget === undefined) {
+            this._snapBack();
+            return;
+        }
         this._swipe.animating = true;
         const track = document.getElementById('slide-track');
         const isRtl = this.state.readingDirection === 'rtl';
@@ -6303,15 +6986,30 @@ const app = {
         track.classList.add('animating');
         track.style.transform = `translate3d(${targetPercent}%, 0, 0)`;
 
-        const onEnd = () => {
+        let finished = false;
+        let fallbackTimer = null;
+
+        const onEnd = (event) => {
+            if (event && event.target !== track) return;
+            if (finished) return;
+            finished = true;
+            if (fallbackTimer !== null) {
+                clearTimeout(fallbackTimer);
+                fallbackTimer = null;
+            }
             track.removeEventListener('transitionend', onEnd);
 
-            // 更新 state
-            if (direction === 'prev') {
-                this.state.currentPage = this._getPrevPageIndex();
-            } else {
-                this.state.currentPage = this._getNextPageIndex();
+            const nextPage = direction === 'prev' ? this._getPrevPageIndex() : this._getNextPageIndex();
+            if (nextPage === null || nextPage === undefined) {
+                track.classList.remove('animating');
+                track.style.transform = 'translate3d(-33.3333%, 0, 0)';
+                this._swipe.animating = false;
+                return;
             }
+
+            // 更新 state
+            this.state.currentPage = nextPage;
+            this.state.readerUserMoved = true;
 
             // ── 无闪烁复位：通过交换 DOM 节点避免重建 ──
             const slidePrev = document.getElementById('slide-prev');
@@ -6376,8 +7074,9 @@ const app = {
         track.addEventListener('transitionend', onEnd);
 
         // 安全超时，防止 transitionend 未触发
-        setTimeout(() => {
-            if (this._swipe.animating) {
+        fallbackTimer = setTimeout(() => {
+            fallbackTimer = null;
+            if (!finished && this._swipe.animating) {
                 onEnd();
             }
         }, 400);
@@ -6386,16 +7085,27 @@ const app = {
     // 回弹到当前页
     _snapBack() {
         const track = document.getElementById('slide-track');
+        if (!track) return;
         track.classList.add('animating');
         track.style.transform = 'translate3d(-33.3333%, 0, 0)';
 
-        const onEnd = () => {
+        let finished = false;
+        let fallbackTimer = null;
+        const onEnd = (event) => {
+            if (event && event.target !== track) return;
+            if (finished) return;
+            finished = true;
+            if (fallbackTimer !== null) {
+                clearTimeout(fallbackTimer);
+                fallbackTimer = null;
+            }
             track.removeEventListener('transitionend', onEnd);
             track.classList.remove('animating');
         };
         track.addEventListener('transitionend', onEnd);
-        setTimeout(() => {
-            track.classList.remove('animating');
+        fallbackTimer = setTimeout(() => {
+            fallbackTimer = null;
+            if (!finished) onEnd();
         }, 400);
     },
 
@@ -6459,6 +7169,12 @@ const app = {
         return save?.();
     },
 
+    cancelPendingReaderProgress() {
+        if (this._progressTimer) clearTimeout(this._progressTimer);
+        this._progressTimer = null;
+        this._pendingProgressSave = null;
+    },
+
     saveProgress(page) {
         const comicId = this.state.currentComic?.comic?.id;
         const body = this.readerProgressSnapshot(page);
@@ -6503,6 +7219,7 @@ const app = {
         await opening;
         if (this._readerLoadToken !== loadToken) return;
         if (position === 'last') {
+            this.state.readerUserMoved = true;
             const total = this.state.currentImages.length;
             const lastPage = Math.max(0, total - 1);
             if (this.state.stripMode) {
@@ -6527,17 +7244,46 @@ const app = {
         }
     },
 
+    canSaveReaderProgress() {
+        return this.state.readerLoaded === true
+            && (this.state.readerProgressRestored === true || this.state.readerUserMoved === true);
+    },
+
+    waitBriefly(promise, timeoutMs = 600) {
+        if (!promise || typeof promise.then !== 'function') return Promise.resolve();
+        let timer = null;
+        return Promise.race([
+            promise.catch(() => {}),
+            new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+        ]).finally(() => {
+            if (timer !== null) clearTimeout(timer);
+        });
+    },
+
     async exitReader() {
+        const canSave = this.canSaveReaderProgress();
+        this.state.readerLoaded = false;
+        this.state.readerProgressRestored = false;
+        this.state.readerUserMoved = false;
+        this._readerLoadToken = (this._readerLoadToken || 0) + 1;
         this.hideUI();
 
+        const comicId = this.state.currentComic?.comic?.id;
         if (this.state.novelMode) {
-            this.flushNovelProgress();
-            const comicId = this.state.currentComic.comic.id;
-            this.applyOptimisticListCoverFromCurrentComic(comicId);
+            let flushPromise = null;
+            if (canSave) {
+                flushPromise = this.flushNovelProgress();
+            } else {
+                this.cancelPendingReaderProgress();
+            }
+            if (flushPromise) await this.waitBriefly(flushPromise, 600);
+            if (comicId) this.applyOptimisticListCoverFromCurrentComic(comicId);
             this.state.lastComicsLoadTime = 0;
             this._exitNovelMode();
-            this.renderContinueReading();
-            this.renderChapterList();
+            if (comicId) {
+                this.renderContinueReading();
+                this.renderChapterList();
+            }
             this.state.listNeedsRender = true;
             this.showPage('comic-detail-page');
             return;
@@ -6546,15 +7292,22 @@ const app = {
         // 清理条漫模式
         this._exitStripMode();
 
-        const comicId = this.state.currentComic.comic.id;
-        this.saveProgress(this.state.currentPage);
-        await this.flushReaderProgress();
-        this.applyOptimisticListCoverFromCurrentComic(comicId);
+        let flushPromise = null;
+        if (canSave) {
+            this.saveProgress(this.state.currentPage);
+            flushPromise = this.flushReaderProgress();
+        } else {
+            this.cancelPendingReaderProgress();
+        }
+        if (flushPromise) await this.waitBriefly(flushPromise, 600);
+        if (comicId) this.applyOptimisticListCoverFromCurrentComic(comicId);
         this.state.lastComicsLoadTime = 0;
 
         // 刷新详情页 UI
-        this.renderContinueReading();
-        this.renderChapterList();
+        if (comicId) {
+            this.renderContinueReading();
+            this.renderChapterList();
+        }
         this.state.listNeedsRender = true;
         this.showPage('comic-detail-page');
     },
@@ -6568,7 +7321,7 @@ const app = {
         document.getElementById('edit-author').value = c.author.map(a => a.name).join(', ');
         document.getElementById('edit-status').value = c.status?.display || '';
         document.getElementById('edit-brief').value = c.brief || '';
-        document.getElementById('edit-cover-preview').src = this.withAssetToken(c.cover || '');
+        document.getElementById('edit-cover-preview').src = this.safeImageUrl(c.cover || '');
         const bgmCoverBtn = document.getElementById('use-bangumi-cover-btn');
         if (bgmCoverBtn) {
             bgmCoverBtn.disabled = false;
@@ -6658,7 +7411,9 @@ const app = {
     },
 
     closeEditModal() {
-        document.getElementById('edit-modal').style.display = 'none';
+        if (typeof document === 'undefined') return;
+        const modal = document.getElementById('edit-modal');
+        if (modal) modal.style.display = 'none';
     },
 
     async saveMetadata() {
@@ -6844,7 +7599,9 @@ const app = {
     },
 
     closeConfirm() {
-        document.getElementById('confirm-modal').style.display = 'none';
+        if (typeof document === 'undefined') return;
+        const modal = document.getElementById('confirm-modal');
+        if (modal) modal.style.display = 'none';
     },
 
     // ─── Navigation ───

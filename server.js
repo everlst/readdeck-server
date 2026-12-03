@@ -22,6 +22,7 @@ const {
   readSeriesBundle,
   readVolumeDetails,
   seriesStorageDir,
+  updateResourcePageCount,
   upsertSeriesIndexes,
   upsertVolumeDetail,
   withSeriesOperation,
@@ -87,6 +88,11 @@ const {
 } = require('./lib/imageProcessor');
 
 const app = express();
+// Older resource indexes can contain an entire command diagnostic in readError.
+app.set('json replacer', (key, value) => {
+  if (key !== 'readError' || !value || value === '图片文件不可读' || value === '缺少 pdfinfo/poppler-utils，页数将在打开时检测') return value;
+  return '资源读取失败';
+});
 const PORT = process.env.PORT || 13000;
 
 // ─── 配置 ───
@@ -101,12 +107,12 @@ const localMetadata = require('./lib/localMetadata').createLocalMetadataService(
 });
 app.use(cors());
 app.use(express.json());
-app.use(express.static(path.join(config.ROOT_DIR, 'public')));
 
 // 认证中间件
 function authMiddleware(req, res, next) {
-  if (req.path === '/api/login' || req.path === '/api/server' || req.path === '/health') return next();
-  if (!req.path.startsWith('/api/')) return next();
+  const normalizedPath = req.path.toLowerCase().replace(/\/+$/, '') || '/';
+  if (['/api/login', '/api/server', '/health'].includes(normalizedPath)) return next();
+  if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
 
   const token = req.headers.authorization?.replace('Bearer ', '') || req.query.token;
   if (!token) return res.status(401).json({ error: 'Unauthorized' });
@@ -116,18 +122,17 @@ function authMiddleware(req, res, next) {
   req.user = payload;
   res.set('Vary', 'Authorization');
   res.set('Cache-Control', 'private, no-cache');
-  if (payload.mustChangePassword && !['/api/verify', '/api/account'].includes(req.path)) {
+  if (payload.mustChangePassword && !['/api/verify', '/api/account'].includes(normalizedPath)) {
     return res.status(403).json({ error: '请先修改默认密码', code: 'PASSWORD_CHANGE_REQUIRED' });
   }
   // 首次鉴权后再启动批量刮削，避免冷启动时影响登录体验。
   if (payload.role === 'reader') {
-    const path = req.path;
-    const account = path === '/api/account' || path === '/api/me' || path === '/api/me/preferences';
-    const progress = path.startsWith('/api/progress');
-    const downloads = path === '/api/downloads' || path.startsWith('/api/downloads/');
-    const localScrape = req.method === 'POST' && path === '/api/local-metadata';
+    const account = ['/api/account', '/api/me', '/api/me/preferences'].includes(normalizedPath);
+    const progress = normalizedPath === '/api/progress' || normalizedPath.startsWith('/api/progress/');
+    const downloads = normalizedPath === '/api/downloads' || normalizedPath.startsWith('/api/downloads/');
+    const localScrape = req.method === 'POST' && normalizedPath === '/api/local-metadata';
     if ((!['GET', 'HEAD'].includes(req.method) && !account && !progress && !downloads && !localScrape)
-      || ['/api/settings', '/api/users', '/api/tasks'].some(prefix => path === prefix || path.startsWith(prefix + '/'))) {
+      || ['/api/settings', '/api/users', '/api/tasks'].some(prefix => normalizedPath === prefix || normalizedPath.startsWith(prefix + '/'))) {
       return res.status(403).json({ error: '需要管理员权限' });
     }
     const json = res.json.bind(res);
@@ -139,7 +144,14 @@ function authMiddleware(req, res, next) {
   }
   access.context.run(payload, () => { if (payload.role === 'admin') scheduleStartupScrape(); next(); });
 }
+function requireAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+  if (req.user.role !== 'admin') return res.status(403).json({ error: '需要管理员权限' });
+  return next();
+}
 app.use(authMiddleware);
+app.use(['/api/users', '/api/settings', '/api/tasks'], requireAdmin);
+app.use(express.static(path.join(config.ROOT_DIR, 'public')));
 
 app.post('/api/local-metadata', async (req, res) => {
   if (!req.is('application/json')) return res.status(415).json({ error: '此接口只接受书籍描述 JSON，不接收资源文件' });
@@ -184,6 +196,10 @@ const upload = multer({
 });
 
 async function resolveSeriesPath(comicId, ...segments) {
+  if (![comicId, ...segments].every(segment => typeof segment === 'string' && segment.length &&
+      segment !== '.' && segment !== '..' && !/[/\\\0]/.test(segment))) {
+    throw Object.assign(new Error('无效的路径段'), { status: 400 });
+  }
   const bundle = await readSeriesBundle(comicId);
   if (!bundle) throw Object.assign(new Error('作品不存在'), { status: 404 });
   return segments.length ? resourcePaths.seriesPath(bundle, ...segments) : resourcePaths.seriesDirectory(bundle);
@@ -219,6 +235,21 @@ function isMissingFileError(error) {
   return ['ENOENT', 'ENOTDIR'].includes(error?.code);
 }
 
+function sendFileError(res, error, fallback, status = 500) {
+  const businessError = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 &&
+    !error.syscall && !error.path && !error.cmd && error.stderr === undefined;
+  return res.status(businessError ? error.status : status).type('json').json({ error: businessError ? error.message : fallback });
+}
+
+function isBitmapType(contentType) {
+  return /^image\/(?:avif|bmp|gif|jpeg|png|webp)$/i.test(contentType);
+}
+
+function restrictActiveContent(res) {
+  res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.set('X-Content-Type-Options', 'nosniff');
+}
+
 function sendFileAsync(res, filePath) {
   return new Promise((resolve, reject) => {
     res.sendFile(filePath, error => {
@@ -244,16 +275,15 @@ async function sendCachedImage(res, filePath, options = {}) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const image = options.resize === false
-        ? { filePath, contentType: contentTypeForImageFile(filePath) }
-        : await streamableImage(filePath);
+      const image = await streamableImage(filePath);
       const contentType = image.contentType || contentTypeForImageFile(image.filePath);
+      if (!isBitmapType(contentType) || path.extname(filePath).toLowerCase() === '.svg') restrictActiveContent(res);
       if (contentType) res.type(contentType);
       await sendFileAsync(res, image.filePath);
       return;
     } catch (error) {
       lastError = error;
-      if (res.headersSent || options.resize === false || !isMissingFileError(error) || attempt > 0) throw error;
+      if (res.headersSent || !isMissingFileError(error) || attempt > 0) throw error;
       console.warn(`[image] 缓存图片发送时丢失，重新生成: ${filePath}: ${error.message}`);
     }
   }
@@ -573,9 +603,18 @@ function dateOnly(value) {
   return Number.isNaN(date.getTime()) ? text : date.toISOString().slice(0, 10);
 }
 
+function volumeOrder(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
 function relationVolumeNumber(relation) {
   const text = [relation?.name_cn, relation?.name].filter(Boolean).join(' ');
-  return parseVolumeNumberFromText(text);
+  const parsed = parseVolumeNumberFromText(text);
+  if (parsed !== null) return parsed;
+  const zeroVolume = /(?:\bvol(?:ume)?\.?\s*0+(?![\d.])|(?:^|[^\d.])0+\s*[卷巻冊册]|[<〈《(]\s*0+\s*[>〉》)])/i;
+  return zeroVolume.test(text.normalize('NFKC')) ? 0 : null;
 }
 
 function isOffprintRelation(relation) {
@@ -643,7 +682,7 @@ function buildVolumeCoverMap(relations) {
   for (const relation of offprints) {
     const volumeNumber = relationVolumeNumber(relation);
     const image = preferLargeBangumiImage(relation.image);
-    if (volumeNumber && image && !out.has(volumeNumber)) {
+    if (volumeNumber !== null && image && !out.has(volumeNumber)) {
       out.set(volumeNumber, image);
       hasExplicit = true;
     }
@@ -666,7 +705,7 @@ function buildVolumeSubjectIdMap(relations) {
   let hasExplicit = false;
   for (const relation of offprints) {
     const volumeNumber = relationVolumeNumber(relation);
-    if (volumeNumber && relation.subjectId && !out.has(volumeNumber)) {
+    if (volumeNumber !== null && relation.subjectId && !out.has(volumeNumber)) {
       out.set(volumeNumber, Number(relation.subjectId));
       hasExplicit = true;
     }
@@ -700,14 +739,14 @@ function buildVolumeSubjectOrderMap(relations) {
     .map((relation, index) => ({
       relation,
       index,
-      order: Number(relation.order || 0),
+      order: volumeOrder(relation.order),
     }))
-    .sort((a, b) => (a.order || a.index + 1) - (b.order || b.index + 1));
+    .sort((a, b) => (a.order ?? a.index + 1) - (b.order ?? b.index + 1));
 
   offprints.forEach(({ relation, order }, index) => {
     const subjectId = Number(relation.subjectId || 0);
     if (!subjectId || out.has(subjectId)) return;
-    out.set(subjectId, order || index + 1);
+    out.set(subjectId, order ?? index + 1);
   });
   return out;
 }
@@ -978,8 +1017,8 @@ function bookFallbackGroupKey(workState, resource, subjectId, detailKey = '') {
 function chapterFallbackGroupKey(workState, resource, groupKey) {
   const split = workState?.manualSplits?.[resource.resourceId];
   if (split?.groupKey) return split.groupKey;
-  const number = Number(resource.detectedNumber || 0);
-  if (number) {
+  const number = volumeOrder(resource.detectedNumber);
+  if (number !== null) {
     const title = normalizeText(resource.originalTitle || resource.title || '');
     return `chapter:${normalizeText(groupKey)}:${number}:${title}`;
   }
@@ -1061,7 +1100,8 @@ function buildBookPresentation(context, progress = {}) {
     const relationCover = preferLargeBangumiImage(relation?.image || '');
     const cover = detail?.cover || relationCover || representative.coverCandidate ||
       `/api/resources/${encodeURIComponent(representative.resourceId)}/cover`;
-    const order = Number(match?.bangumiOrder || relation?.order || representative.detectedNumber || 0);
+    const localOrder = volumeOrder(representative.detectedNumber);
+    const order = localOrder === 0 ? 0 : volumeOrder(match?.bangumiOrder) ?? volumeOrder(relation?.order) ?? localOrder;
     const book = {
       bookKey: record.bookKey,
       subjectId,
@@ -1073,7 +1113,7 @@ function buildBookPresentation(context, progress = {}) {
       sectionTitle,
       title,
       cover,
-      order: order || null,
+      order,
       versionCount: record.versions.length,
       representativeResourceId: representative.resourceId,
       representativeSeriesId: representative.seriesId,
@@ -1093,7 +1133,7 @@ function buildBookPresentation(context, progress = {}) {
   const kindRank = { offprint: 0, related: 1, local: 2 };
   books.sort((a, b) =>
     (kindRank[a.matchKind] ?? 3) - (kindRank[b.matchKind] ?? 3) ||
-    (Number(a.order || Number.MAX_SAFE_INTEGER) - Number(b.order || Number.MAX_SAFE_INTEGER)) ||
+    ((a.order ?? Infinity) - (b.order ?? Infinity)) ||
     naturalCompare(a.title, b.title)
   );
   const sectionMap = new Map();
@@ -1204,7 +1244,7 @@ function buildChapterPresentation(context, progress = {}, bookPresentation = nul
         chapterUuid: resource.resourceId,
         chapterTitle: book.title || resource.title || resource.originalTitle || '',
         groupName: context.category === 'novel' ? '卷册' : '单行本',
-        order: book.order || resource.detectedNumber || 0,
+        order: book.order ?? volumeOrder(resource.detectedNumber),
         resourceId: resource.resourceId,
         seriesId: resource.seriesId,
         sourceId: resource.sourceId || '',
@@ -1228,7 +1268,7 @@ function buildChapterPresentation(context, progress = {}, bookPresentation = nul
 async function getLocalEpubBrief(resources = []) {
   const epubResources = (resources || [])
     .filter(resource => resource.type === 'epub' && resource.readable !== false)
-    .sort((a, b) => (a.detectedNumber || 0) - (b.detectedNumber || 0) || naturalCompare(a.title, b.title));
+    .sort((a, b) => (volumeOrder(a.detectedNumber) ?? Infinity) - (volumeOrder(b.detectedNumber) ?? Infinity) || naturalCompare(a.title, b.title));
 
   for (const resource of epubResources) {
     const description = await getLocalEpubResourceBrief(resource);
@@ -1271,7 +1311,7 @@ function localSummaryFromVolumeMatch(match) {
 
 async function getRawLocalEpubResourceSummary(resource) {
   if (!resource || resource.type !== 'epub') return null;
-  const rawSummary = String(await getEpubBrief(resource).catch(() => '') || '').trim();
+  const rawSummary = String(await getEpubBrief(resource, { readOnly: access.isReader() }).catch(() => '') || '').trim();
   if (!rawSummary) return null;
   return fallbackSummaryResult(rawSummary);
 }
@@ -1284,61 +1324,35 @@ async function getLocalEpubResourceBrief(resource) {
 const DETAIL_PAGE_COUNT_RESOURCE_TYPES = new Set(['image', 'directory', 'zip', 'cbz', 'rar', 'pdf']);
 
 function shouldResolveDetailPageCount(resource) {
-  return DETAIL_PAGE_COUNT_RESOURCE_TYPES.has(resource?.type) && Number(resource.pageCount || 0) <= 0;
+  return DETAIL_PAGE_COUNT_RESOURCE_TYPES.has(resource?.type) &&
+    (Number(resource.pageCount || 0) <= 0 || resource.readable === false || !!resource.readError);
 }
 
-async function persistResourcePageCount(bundle, nextResource) {
-  const seriesId = bundle?.series?.seriesId;
-  await withSeriesOperation(seriesId, async () => {
-    const latest = await readSeriesBundle(seriesId);
-    if (!latest) return;
-    const nextResources = (latest.resources || []).map(resource =>
-      resource.resourceId === nextResource.resourceId
-        ? {
-            ...resource,
-            pageCount: nextResource.pageCount,
-            readable: nextResource.readable,
-            readError: nextResource.readError,
-            coverCandidate: nextResource.coverCandidate,
-          }
-        : resource
-    );
-    const writtenSeries = await writeSeriesBundle(latest.series, nextResources, {
-      bangumi: latest.bangumi,
-      relations: latest.relations,
-      persons: latest.persons,
-      characters: latest.characters,
-      translations: latest.translations,
-      volumeDetails: latest.volumeDetails,
-    });
-    await upsertSeriesIndexes(writtenSeries, nextResources);
-    bundle.series = writtenSeries;
-    bundle.resources = nextResources;
-  });
-  invalidateComicsCache();
+async function persistResourcePageCount(bundle, nextResource, sourceRevision) {
+  const updated = await updateResourcePageCount(bundle.series.seriesId, nextResource, sourceRevision);
+  if (updated) invalidateComicsCache();
+  return updated;
 }
 
 async function resolveDetailPageCount(bundle, resource) {
   if (!shouldResolveDetailPageCount(resource)) return resource;
 
-  const probe = await probeReadable(resource);
+  const before = await resourcePaths.validateResource(resource).catch(() => null);
+  if (!before) return resource;
+  const probe = await probeReadable(before);
   const pageCount = Number(probe?.pageCount || 0);
+  if (!Number.isSafeInteger(pageCount) || pageCount <= 0) return resource;
   const nextResource = {
     ...resource,
     pageCount,
-    readable: probe?.readable !== false,
-    readError: probe?.error || '',
-    coverCandidate: pageCount > 0
-      ? `/api/resources/${encodeURIComponent(resource.resourceId)}/cover`
-      : (resource.coverCandidate || ''),
+    readable: true,
+    readError: '',
+    coverCandidate: `/api/resources/${encodeURIComponent(resource.resourceId)}/cover`,
   };
-  const changed =
-    Number(resource.pageCount || 0) !== nextResource.pageCount ||
-    resource.readable !== nextResource.readable ||
-    String(resource.readError || '') !== String(nextResource.readError || '') ||
-    String(resource.coverCandidate || '') !== String(nextResource.coverCandidate || '');
-
-  if (changed) await persistResourcePageCount(bundle, nextResource);
+  if (!access.isReader() && !await persistResourcePageCount(bundle, nextResource, before.sourceRevision)) {
+    return await getResource(resource.resourceId) || resource;
+  }
+  bundle.resources = bundle.resources.map(item => item.resourceId === resource.resourceId ? nextResource : item);
   return nextResource;
 }
 
@@ -1347,7 +1361,7 @@ async function buildVolumeSubChapters(resource) {
 
   if (resource.type === 'epub') {
     try {
-      const manifest = await getEpubManifest(resource);
+      const manifest = await getEpubManifest(resource, { readOnly: access.isReader() });
       // Prefer the real "目录" (book TOC) from nav.xhtml/NCX, fall back to spine chapters.
       const tocFlat = Array.isArray(manifest.tocFlat) ? manifest.tocFlat : [];
       if (tocFlat.length > 0) {
@@ -1750,90 +1764,49 @@ app.get('/api/categories', async (req, res) => {
 });
 
 // ─── 漫画搜索 ───
-app.get('/api/comics/search', async (req, res) => {
+async function searchComics(req, res) {
   try {
-    const keyword = (req.query.q || '').trim().toLowerCase();
+    const { q = '' } = req.query;
+    if (typeof q !== 'string' || q.length > 200) return res.status(400).json({ error: '搜索词必须为 200 字以内的文本' });
+    const keyword = q.trim().toLowerCase();
     if (!keyword) return res.json([]);
+    const letters = Array.from(keyword);
 
-    // 构建模糊匹配正则：将每个字符之间插入 .* 实现模糊匹配
-    const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const fuzzyPattern = escaped.split('').join('.*');
-    let fuzzyRegex;
-    try {
-      fuzzyRegex = new RegExp(fuzzyPattern, 'i');
-    } catch (e) {
-      fuzzyRegex = null;
-    }
-
-    const isMatch = (text) => {
-      if (!text) return false;
-      const lower = text.toLowerCase();
-      if (lower.includes(keyword)) return true;
-      if (fuzzyRegex && fuzzyRegex.test(lower)) return true;
-      return false;
-    };
-
-    const getScore = (text) => {
-      if (!text) return 0;
-      const lower = text.toLowerCase();
-      if (lower === keyword) return 100;
-      if (lower.startsWith(keyword)) return 80;
-      if (lower.includes(keyword)) return 60;
-      if (fuzzyRegex && fuzzyRegex.test(lower)) return 30;
+    function score(value) {
+      const text = String(value || '').toLowerCase();
+      if (text === keyword) return 100;
+      if (text.startsWith(keyword)) return 80;
+      if (text.includes(keyword)) return 60;
+      let matched = 0;
+      for (const character of text) {
+        if (character === letters[matched]) matched += 1;
+        if (matched === letters.length) return 30;
+      }
       return 0;
-    };
-
-    // 优先从缓存读取漫画列表以复用 latestAddedAt 和元数据仓计算结果
-    let allComics = await getCachedComicList(false);
-    const category = String(req.query.category || '').trim();
-    if (category) allComics = allComics.filter(comic => (comic.category || 'comic') === category);
-
-    const results = [];
-    for (const comic of allComics) {
-      const nameMatch = isMatch(comic.name);
-      const aliasMatch = isMatch(comic.alias || '');
-      const authorMatch = isMatch(comic.author);
-      const tagMatch = isMatch((comic.tags || []).join(' '));
-      const publisherMatch = isMatch((comic.publishers || []).join(' '));
-      const briefMatch = isMatch(comic.brief || '');
-
-      if (!nameMatch && !aliasMatch && !authorMatch && !tagMatch && !publisherMatch && !briefMatch) continue;
-
-      const score = Math.max(
-        getScore(comic.name),
-        getScore(comic.alias || ''),
-        getScore(comic.author),
-        getScore((comic.tags || []).join(' ')),
-        getScore((comic.publishers || []).join(' ')),
-        getScore(comic.brief || '')
-      );
-
-      results.push({
-        ...comic,
-        _score: score,
-        _matchFields: [
-          nameMatch ? 'name' : null,
-          aliasMatch ? 'alias' : null,
-          authorMatch ? 'author' : null,
-          tagMatch ? 'tag' : null,
-          publisherMatch ? 'publisher' : null,
-          briefMatch ? 'brief' : null
-        ].filter(Boolean)
-      });
     }
 
-    // 默认按匹配分数降序排列
-    results.sort((a, b) => b._score - a._score);
-    res.json(results);
+    const category = String(req.query.category || '').trim();
+    const results = [];
+    for (const comic of await getCachedComicList(false)) {
+      if (category && (comic.category || 'comic') !== category) continue;
+      const scores = {
+        name: score(comic.name),
+        alias: score(comic.alias),
+        author: score(comic.author),
+        tag: score((comic.tags || []).join(' ')),
+        publisher: score((comic.publishers || []).join(' ')),
+        brief: score(comic.brief),
+      };
+      const fields = Object.keys(scores).filter(field => scores[field] > 0);
+      if (fields.length) results.push({ ...comic, _score: Math.max(...Object.values(scores)), _matchFields: fields });
+    }
+    res.json(results.sort((a, b) => b._score - a._score));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: '无法搜索作品' });
   }
-});
-
-app.get('/api/library/search', async (req, res) => {
-  req.url = `/api/comics/search?q=${encodeURIComponent(req.query.q || '')}`;
-  app._router.handle(req, res);
-});
+}
+app.get('/api/comics/search', searchComics);
+app.get('/api/library/search', searchComics);
 
 app.get('/api/tags', async (req, res) => {
   try {
@@ -1897,16 +1870,16 @@ async function sendLegacyComicDetail(req, res) {
         resource.groupName ||
         (resource.contentType === 'volume' ? '单行本' : (resource.contentType === 'mixed_bundle' ? '混合资源' : '章节'));
       if (!groups[groupKey]) groups[groupKey] = [];
-      const order = resource.detectedNumber ?? groups[groupKey].length + 1;
+      const localOrder = volumeOrder(resource.detectedNumber);
+      const order = localOrder ?? groups[groupKey].length + 1;
       const volumeMatch = resource.contentType === 'volume' ? findVolumeMatch(bundle, resource) : null;
       const matchedSubjectId = confirmedVolumeSubjectId(volumeMatch);
       const legacySubjectId = resource.contentType === 'volume' && !useVolumeMatches
-        ? (volumeSubjectIdMap.get(Number(resource.detectedNumber || 0)) || null)
+        ? (volumeSubjectIdMap.get(localOrder) || null)
         : null;
       const bangumiSubjectId = matchedSubjectId || legacySubjectId || null;
-      const bangumiOrder = Number(volumeMatch?.bangumiOrder || 0) ||
-        (bangumiSubjectId ? volumeSubjectOrderMap.get(Number(bangumiSubjectId)) : 0) ||
-        Number.MAX_SAFE_INTEGER;
+      const bangumiOrder = localOrder === 0 ? 0 : volumeOrder(volumeMatch?.bangumiOrder) ??
+        volumeSubjectOrderMap.get(bangumiSubjectId) ?? Infinity;
       const displayTitle = resource.contentType === 'volume'
         ? volumeDisplayTitleForCategory(resource, volumeMatch, currentCategory, series)
         : (resource.title || `${groupName} ${order}`);
@@ -1925,7 +1898,7 @@ async function sendLegacyComicDetail(req, res) {
         cover: resource.coverCandidate || `/api/resources/${encodeURIComponent(resource.resourceId)}/cover`,
         _sortMatched: resource.contentType === 'volume' && !!bangumiSubjectId,
         _sortBangumiOrder: bangumiOrder,
-        _sortLocalOrder: Number(resource.detectedNumber || 0) || Number.MAX_SAFE_INTEGER,
+        _sortLocalOrder: localOrder ?? Infinity,
       });
     }
     for (const chapters of Object.values(groups)) {
@@ -1948,22 +1921,22 @@ async function sendLegacyComicDetail(req, res) {
       .filter(resource => resource.contentType === 'volume')
       .map(resource => {
         const match = findVolumeMatch(bundle, resource);
+        const localOrder = volumeOrder(resource.detectedNumber);
         const matchedSubjectId = confirmedVolumeSubjectId(match);
         const legacySubjectId = useVolumeMatches
           ? null
-          : (volumeSubjectIdMap.get(Number(resource.detectedNumber || 0)) || null);
+          : (volumeSubjectIdMap.get(localOrder) || null);
         const bangumiSubjectId = matchedSubjectId || legacySubjectId || null;
         const relationCover = bangumiSubjectId
           ? volumeSubjectCoverMap.get(Number(bangumiSubjectId))
           : '';
         const legacyCover = useVolumeMatches
           ? ''
-          : volumeCoverMap.get(Number(resource.detectedNumber || 0));
-        const localOrder = Number(resource.detectedNumber || 0);
+          : volumeCoverMap.get(localOrder);
         return {
           resourceId: resource.resourceId,
           title: volumeDisplayTitleForCategory(resource, match, currentCategory, series),
-          order: resource.detectedNumber || null,
+          order: localOrder,
           pageCount: resource.pageCount || 0,
           type: resource.type,
           category: resource.category || currentCategory,
@@ -1973,12 +1946,9 @@ async function sendLegacyComicDetail(req, res) {
           bangumiSubjectId,
           volumeMatch: match || null,
           _sortMatched: !!bangumiSubjectId,
-          _sortBangumiOrder: bangumiSubjectId
-            ? (Number(match?.bangumiOrder || 0) ||
-              volumeSubjectOrderMap.get(Number(bangumiSubjectId)) ||
-              Number.MAX_SAFE_INTEGER)
-            : Number.MAX_SAFE_INTEGER,
-          _sortLocalOrder: Number.isFinite(localOrder) && localOrder > 0 ? localOrder : Number.MAX_SAFE_INTEGER,
+          _sortBangumiOrder: localOrder === 0 ? 0 : volumeOrder(match?.bangumiOrder) ??
+            volumeSubjectOrderMap.get(bangumiSubjectId) ?? Infinity,
+          _sortLocalOrder: localOrder ?? Infinity,
         };
       })
       .sort((a, b) => Number(b._sortMatched) - Number(a._sortMatched) ||
@@ -1986,13 +1956,13 @@ async function sendLegacyComicDetail(req, res) {
         (a._sortLocalOrder - b._sortLocalOrder) ||
         naturalCompare(a.title, b.title))
       .map(({ _sortMatched, _sortBangumiOrder, _sortLocalOrder, ...volume }) => volume);
-    const localVolumeNumbers = new Set(localVolumes.map(volume => Number(volume.order)).filter(Boolean));
+    const localVolumeNumbers = new Set(localVolumes.map(volume => volume.order).filter(number => number !== null));
     const visibleRelations = resolvedRelations.filter(relation => {
       if (relation.localSeriesId === series.seriesId) return false;
       if (relation.localSeriesId) return true;
       if (isOffprintRelation(relation)) return false;
       const volumeNumber = relationVolumeNumber(relation);
-      return !(volumeNumber && localVolumeNumbers.has(volumeNumber));
+      return !localVolumeNumbers.has(volumeNumber);
     });
     const cover = await resolveSeriesCover(series.seriesId, series.cover);
     const seriesIndex = await readIndex('series-index.json', []);
@@ -2120,7 +2090,7 @@ async function sendLegacyComicDetail(req, res) {
       translations: translations || [],
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取作品详情');
   }
 }
 
@@ -2310,12 +2280,13 @@ app.get('/api/comics/:comicId/cover/:filename', async (req, res) => {
     const filePath = await resolveSeriesPath(req.params.comicId, req.params.filename);
     await sendCachedImage(res, filePath);
   } catch (error) {
-    res.status(404).json({ error: 'Cover not found' });
+    sendFileError(res, error, 'Cover not found', 404);
   }
 });
 
 app.get('/api/series/:comicId/custom-cover', async (req, res) => {
   try {
+    if (!await readSeriesBundle(req.params.comicId)) return res.status(404).json({ error: 'Cover not found' });
     const filePath = await findCustomCoverFile(req.params.comicId);
     if (!filePath) return res.status(404).json({ error: 'Cover not found' });
     await sendCachedImage(res, filePath, {
@@ -2323,7 +2294,7 @@ app.get('/api/series/:comicId/custom-cover', async (req, res) => {
       maxAge: 0,
     });
   } catch (error) {
-    res.status(404).json({ error: 'Cover not found' });
+    sendFileError(res, error, 'Cover not found', 404);
   }
 });
 
@@ -2335,7 +2306,7 @@ app.get('/api/resources/:resourceId/pages', async (req, res) => {
       pageCount: Number(req.query.pageCount),
     }));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取资源页数');
   }
 });
 
@@ -2349,7 +2320,7 @@ app.get('/api/resources/:resourceId/page/:pageNumber', async (req, res) => {
       maxAge: '30d',
     });
   } catch (error) {
-    res.status(404).json({ error: error.message || 'Page not found' });
+    sendFileError(res, error, 'Page not found', 404);
   }
 });
 
@@ -2360,7 +2331,7 @@ app.get('/api/resources/:resourceId/epub/manifest', async (req, res) => {
     await markResourceCacheActive(resource);
     res.json(await getEpubManifest(resource));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取 EPUB 目录');
   }
 });
 
@@ -2373,9 +2344,9 @@ app.get('/api/resources/:resourceId/epub/file', async (req, res) => {
     res.set('Content-Type', 'application/epub+zip');
     res.set('Cache-Control', 'private, no-cache');
     res.set('Accept-Ranges', 'bytes');
-    res.sendFile(path.resolve(filePath));
+    await sendFileAsync(res, path.resolve(filePath));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取 EPUB 文件');
   }
 });
 
@@ -2386,7 +2357,7 @@ app.get('/api/resources/:resourceId/epub/chapter/:chapterIndex', async (req, res
     await markResourceCacheActive(resource);
     res.json(await getEpubChapter(resource, Number(req.params.chapterIndex)));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取 EPUB 章节');
   }
 });
 
@@ -2394,16 +2365,19 @@ app.get('/api/resources/:resourceId/epub/assets/*', async (req, res) => {
   try {
     const resource = await getResource(req.params.resourceId);
     if (!resource || resource.type !== 'epub') return res.status(404).json({ error: 'EPUB not found' });
-    await markResourceCacheActive(resource);
     const entry = String(req.params[0] || '');
     const filePath = await getEpubAssetFile(resource, entry);
-    res.set('Content-Type', contentTypeForEpubAsset(entry));
-    await sendCachedImage(res, filePath, {
-      immutable: true,
-      seconds: 30 * 24 * 3600,
-    });
+    await markResourceCacheActive(resource);
+    const contentType = contentTypeForEpubAsset(filePath);
+    if (isBitmapType(contentType)) {
+      await sendCachedImage(res, filePath, { immutable: true, seconds: 30 * 24 * 3600 });
+    } else {
+      restrictActiveContent(res);
+      res.type(contentType);
+      await sendFileAsync(res, filePath);
+    }
   } catch (error) {
-    res.status(404).json({ error: error.message || 'EPUB asset not found' });
+    sendFileError(res, error, 'EPUB asset not found', 404);
   }
 });
 
@@ -2433,10 +2407,10 @@ async function sendLegacyVolumeDetail(req, res) {
     const useVolumeMatches = hasVolumeMatches(bundle);
     const volumeMatch = findVolumeMatch(bundle, resource);
     const matchedSubjectId = confirmedVolumeSubjectId(volumeMatch);
-    const volumeNumber = resource.detectedNumber || null;
+    const volumeNumber = volumeOrder(resource.detectedNumber);
     const legacySubjectId = useVolumeMatches
       ? null
-      : (volumeNumber ? (volumeSubjectIdMap.get(Number(volumeNumber)) || null) : null);
+      : (volumeSubjectIdMap.get(volumeNumber) || null);
     const bangumiSubjectId = matchedSubjectId || legacySubjectId || null;
     const detailKey = confirmedVolumeDetailKey(volumeMatch) || String(bangumiSubjectId || '');
     const finalWebResult = hasWebScrapeResult(bundle);
@@ -2450,7 +2424,7 @@ async function sendLegacyVolumeDetail(req, res) {
     );
 
     const localCover = (bangumiSubjectId ? volumeSubjectCoverMap.get(Number(bangumiSubjectId)) : '') ||
-      (useVolumeMatches ? '' : volumeCoverMap.get(Number(volumeNumber || 0))) ||
+      (useVolumeMatches ? '' : volumeCoverMap.get(volumeNumber)) ||
       resource.coverCandidate ||
       `/api/resources/${encodeURIComponent(resource.resourceId)}/cover`;
 
@@ -2480,7 +2454,7 @@ async function sendLegacyVolumeDetail(req, res) {
       return res.json(presentedVolumeDetail(base, persisted, cachedLocalSummary, finalWebResult));
     }
 
-    if (!bangumiSubjectId) {
+    if (!bangumiSubjectId || access.isReader()) {
       if (cachedLocalSummary) return res.json(base);
       const rawLocalSummary = await getRawLocalEpubResourceSummary(resource);
       return res.json({
@@ -2530,7 +2504,7 @@ async function sendLegacyVolumeDetail(req, res) {
       bangumiUrl: `https://bangumi.tv/subject/${bangumiSubjectId}`,
       translation: fallbackLocalSummary?.translation || translation,
       resourceIds: [resource.resourceId],
-      volumeNumbers: volumeNumber ? [volumeNumber] : [],
+      volumeNumbers: volumeNumber !== null ? [volumeNumber] : [],
     });
 
     res.json({
@@ -2543,7 +2517,7 @@ async function sendLegacyVolumeDetail(req, res) {
       date: detail?.date || '',
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取单本详情');
   }
 }
 
@@ -2592,7 +2566,7 @@ app.get('/api/comics/:comicId/volumes/:resourceId', async (req, res) => {
       resourceId: resource.resourceId,
       seriesId: resource.seriesId,
       title: displayTitle,
-      order: resource.detectedNumber || null,
+      order: volumeOrder(resource.detectedNumber),
       pageCount: Number(resource.pageCount || 0),
       chapterCount: resource.type === 'epub' ? subChapters.length : 0,
       type: resource.type || '',
@@ -2632,7 +2606,7 @@ app.get('/api/comics/:comicId/volumes/:resourceId', async (req, res) => {
       return res.json(presentedVolumeDetail(base, persisted, cachedLocalSummary, finalWebResult));
     }
 
-    if (!subjectId) {
+    if (!subjectId || access.isReader()) {
       if (cachedLocalSummary) return res.json(base);
       const rawLocalSummary = await getRawLocalEpubResourceSummary(resource);
       return res.json({
@@ -2673,7 +2647,7 @@ app.get('/api/comics/:comicId/volumes/:resourceId', async (req, res) => {
       bangumiUrl: `https://bangumi.tv/subject/${subjectId}`,
       translation: fallbackLocalSummary?.translation || translation,
       resourceIds: versions.map(version => version.resourceId),
-      volumeNumbers: unique(versions.map(version => Number(version.detectedNumber || 0)).filter(Boolean)),
+      volumeNumbers: [...new Set(versions.map(version => volumeOrder(version.detectedNumber)).filter(number => number !== null))],
     });
     return res.json({
       ...base,
@@ -2685,7 +2659,7 @@ app.get('/api/comics/:comicId/volumes/:resourceId', async (req, res) => {
       date: detail?.date || '',
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取单本详情');
   }
 });
 
@@ -2707,11 +2681,11 @@ app.get('/api/resources/:resourceId/cover', async (req, res) => {
       maxAge: '30d',
     });
   } catch (error) {
-    res.status(404).json({ error: error.message || 'Cover not found' });
+    sendFileError(res, error, 'Cover not found', 404);
   }
 });
 
-app.delete('/api/resources/:resourceId/page/:pageNumber', async (req, res) => {
+app.delete('/api/resources/:resourceId/page/:pageNumber', requireAdmin, async (req, res) => {
   try {
     const resource = await getResource(req.params.resourceId);
     if (!resource) return res.status(404).json({ error: '资源不存在' });
@@ -2722,10 +2696,10 @@ app.delete('/api/resources/:resourceId/page/:pageNumber', async (req, res) => {
     await fs.unlink(target);
     await enqueueTask('scanLibrary', { reason: 'image_deleted', fastScan: true, changedPaths: [target] });
     invalidateComicsCache(); res.json({ success: true });
-  } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+  } catch (error) { sendFileError(res, error, '无法删除资源图片'); }
 });
 
-app.delete('/api/resources/:resourceId', async (req, res) => {
+app.delete('/api/resources/:resourceId', requireAdmin, async (req, res) => {
   try {
     const resource = await getResource(req.params.resourceId);
     if (!resource) return res.status(404).json({ error: 'Resource not found' });
@@ -2733,7 +2707,7 @@ app.delete('/api/resources/:resourceId', async (req, res) => {
     try {
       targetPath = await configuredResourcePath(resource);
     } catch (error) {
-      return res.status(403).json({ error: error.message });
+      return sendFileError(res, error, '资源路径不可用', 403);
     }
     await fs.rm(targetPath, { recursive: true, force: false });
     const task = await enqueueTask('scanLibrary', {
@@ -2749,7 +2723,7 @@ app.delete('/api/resources/:resourceId', async (req, res) => {
       taskId: task.id,
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法删除资源');
   }
 });
 
@@ -2806,7 +2780,7 @@ app.post('/api/tasks/series/:seriesId/rescrape', async (req, res) => {
   }
 });
 
-app.delete('/api/comics/:comicId/bangumi', async (req, res) => {
+app.delete('/api/comics/:comicId/bangumi', requireAdmin, async (req, res) => {
   try {
     const context = await loadLogicalWorkContext(req.params.comicId);
     if (!context) return res.status(404).json({ error: 'Comic not found' });
@@ -2821,7 +2795,7 @@ app.delete('/api/comics/:comicId/bangumi', async (req, res) => {
   }
 });
 
-app.put('/api/comics/:comicId/group-overrides/:resourceId', async (req, res) => {
+app.put('/api/comics/:comicId/group-overrides/:resourceId', requireAdmin, async (req, res) => {
   try {
     const context = await loadLogicalWorkContext(req.params.comicId);
     if (!context) return res.status(404).json({ error: 'Comic not found' });
@@ -2838,7 +2812,7 @@ app.put('/api/comics/:comicId/group-overrides/:resourceId', async (req, res) => 
   }
 });
 
-app.delete('/api/comics/:comicId/group-overrides/:resourceId', async (req, res) => {
+app.delete('/api/comics/:comicId/group-overrides/:resourceId', requireAdmin, async (req, res) => {
   try {
     const context = await loadLogicalWorkContext(req.params.comicId);
     if (!context) return res.status(404).json({ error: 'Comic not found' });
@@ -2869,7 +2843,7 @@ app.get('/api/comics/:comicId/:groupName/:chapterDir/images', async (req, res) =
       });
     res.json({ images });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法读取章节图片');
   }
 });
 
@@ -2877,15 +2851,19 @@ app.get('/api/comics/:comicId/:groupName/:chapterDir/images', async (req, res) =
 app.get('/api/comics/:comicId/:groupName/:chapterDir/image/:filename', async (req, res) => {
   try {
     const { comicId, groupName, chapterDir, filename } = req.params;
+    if (!isImageFile(filename)) {
+      restrictActiveContent(res);
+      return res.status(404).json({ error: 'Image not found' });
+    }
     const imagePath = await resolveSeriesPath(comicId, groupName, chapterDir, filename);
     await sendCachedImage(res, imagePath);
   } catch (error) {
-    res.status(404).json({ error: 'Image not found' });
+    sendFileError(res, error, 'Image not found', 404);
   }
 });
 
 // ─── 更新元数据 ───
-app.put('/api/comics/:comicId/metadata', async (req, res) => {
+app.put('/api/comics/:comicId/metadata', requireAdmin, async (req, res) => {
   try {
     const updates = req.body || {};
     if (updates.name !== undefined && !String(updates.name || '').trim()) {
@@ -2904,7 +2882,7 @@ app.put('/api/comics/:comicId/metadata', async (req, res) => {
       ? null
       : (Array.isArray(updates.author)
         ? updates.author
-        : String(updates.author || '').split(/[,，]/));
+        : String(updates.author || '').split(/[,，、]/));
     const nextAuthorRecords = authorValues?.map(author => {
       const name = String(author?.name ?? author ?? '').trim();
       return {
@@ -2998,12 +2976,12 @@ app.put('/api/comics/:comicId/metadata', async (req, res) => {
     invalidateComicsCache();
     res.json({ success: true, series: writtenSeries });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法保存元数据');
   }
 });
 
 // ─── 上传封面 ───
-app.post('/api/comics/:comicId/cover', upload.single('cover'), async (req, res) => {
+app.post('/api/comics/:comicId/cover', requireAdmin, upload.single('cover'), async (req, res) => {
   try {
     if (!req.file?.buffer) return res.status(400).json({ error: 'No file uploaded' });
     const bundle = await readSeriesBundle(req.params.comicId);
@@ -3019,11 +2997,11 @@ app.post('/api/comics/:comicId/cover', upload.single('cover'), async (req, res) 
       path: coverPath,
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法保存封面');
   }
 });
 
-app.post('/api/comics/:comicId/cover/from-page', async (req, res) => {
+app.post('/api/comics/:comicId/cover/from-page', requireAdmin, async (req, res) => {
   try {
     const resourceId = String(req.body?.resourceId || '').trim();
     const pageNumber = Number(req.body?.pageNumber || 0);
@@ -3045,11 +3023,11 @@ app.post('/api/comics/:comicId/cover/from-page', async (req, res) => {
     invalidateComicsCache();
     res.json({ success: true, path: coverPath });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法保存封面');
   }
 });
 
-app.post('/api/comics/:comicId/cover/from-bangumi', async (req, res) => {
+app.post('/api/comics/:comicId/cover/from-bangumi', requireAdmin, async (req, res) => {
   try {
     const bundle = await readSeriesBundle(req.params.comicId);
     if (!bundle) return res.status(404).json({ error: 'Comic not found' });
@@ -3075,12 +3053,12 @@ app.post('/api/comics/:comicId/cover/from-bangumi', async (req, res) => {
       subjectId,
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法保存封面');
   }
 });
 
 // ─── 删除封面 ───
-app.delete('/api/comics/:comicId/cover', async (req, res) => {
+app.delete('/api/comics/:comicId/cover', requireAdmin, async (req, res) => {
   try {
     const bundle = await readSeriesBundle(req.params.comicId);
     if (!bundle) return res.status(404).json({ error: 'Comic not found' });
@@ -3092,12 +3070,12 @@ app.delete('/api/comics/:comicId/cover', async (req, res) => {
     invalidateComicsCache();
     res.json({ success: true, path: coverPath });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法删除封面');
   }
 });
 
 // ─── 删除章节 ───
-app.delete('/api/comics/:comicId/:groupName/:chapterDir', async (req, res) => {
+app.delete('/api/comics/:comicId/:groupName/:chapterDir', requireAdmin, async (req, res) => {
   try {
     const { comicId, groupName, chapterDir } = req.params;
     const chapterPath = await resolveSeriesPath(comicId, groupName, chapterDir);
@@ -3106,12 +3084,12 @@ app.delete('/api/comics/:comicId/:groupName/:chapterDir', async (req, res) => {
     invalidateComicsCache();
     res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法删除章节');
   }
 });
 
 // ─── 删除漫画 ───
-app.delete('/api/comics/:comicId', async (req, res) => {
+app.delete('/api/comics/:comicId', requireAdmin, async (req, res) => {
   try {
     const bundle = await readSeriesBundle(req.params.comicId);
     if (!bundle) return res.status(404).json({ error: 'Comic not found' });
@@ -3121,19 +3099,23 @@ app.delete('/api/comics/:comicId', async (req, res) => {
     invalidateComicsCache();
     res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法删除资源');
   }
 });
 
 // ─── 删除单张图片 ───
-app.delete('/api/comics/:comicId/:groupName/:chapterDir/image/:filename', async (req, res) => {
+app.delete('/api/comics/:comicId/:groupName/:chapterDir/image/:filename', requireAdmin, async (req, res) => {
   try {
     const { comicId, groupName, chapterDir, filename } = req.params;
+    if (!isImageFile(filename)) {
+      restrictActiveContent(res);
+      return res.status(404).json({ error: 'Image not found' });
+    }
     const imagePath = await resolveSeriesPath(comicId, groupName, chapterDir, filename);
     await fs.unlink(imagePath);
     res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    sendFileError(res, error, '无法删除章节图片');
   }
 });
 
@@ -3167,4 +3149,8 @@ async function startServer() {
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 }
-startServer().catch(error => { console.error('[startup]', error.message); process.exitCode = 1; });
+// The device launcher imports this module after preparing its runtime.
+if (require.main === module || module.parent?.filename === path.join(__dirname, 'scripts', 'start-device-server.mjs')) {
+  startServer().catch(error => { console.error('[startup]', error.message); process.exitCode = 1; });
+}
+module.exports = app;

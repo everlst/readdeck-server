@@ -1,6 +1,6 @@
 {
   "name": "readdeck-server",
-  "version": "2.1.8.4",
+  "version": "2.1.8.5",
   "description": "ReadDeck private reading server and web client",
   "main": "server.js",
   "scripts": {
@@ -36,16 +36,19 @@
     "test:scan-discovery": "node scripts/scan-discovery-test.js && node scripts/scan-consistency-test.js && node scripts/scan-live-test.js",
     "test:detail-display": "node scripts/user-preferences-test.js && node scripts/entity-summaries-test.js && node scripts/chapter-metadata-exclusion-test.js && node scripts/detail-preferences-client-test.js",
     "test:reader-navigation": "node scripts/resource-progress-test.js && node scripts/reader-session-test.js && node scripts/reader-navigation-test.js",
-    "test:legacy-numbering": "node scripts/legacy-numbering-test.js"
+    "test:legacy-numbering": "node scripts/legacy-numbering-test.js",
+    "test:security-hardening": "node scripts/security-hardening-test.js",
+    "test:scan-queue-hardening": "node scripts/scan-queue-hardening-test.js",
+    "test:web-security-reader": "node scripts/web-security-reader-test.js"
   },
   "license": "MIT",
   "dependencies": {
     "chokidar": "^5.0.0",
     "cors": "^2.8.5",
-    "express": "^4.18.2",
-    "multer": "^1.4.5-lts.1",
+    "express": "^4.22.3",
+    "multer": "^2.5.0",
     "opencc-js": "1.4.2",
-    "sharp": "^0.34.5",
-    "undici": "^6.28.1"
+    "sharp": "^0.35.6",
+    "undici": "^6.29.1"
   }
 }

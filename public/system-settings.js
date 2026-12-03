@@ -2,6 +2,7 @@
 const systemSettings = {
   aiModels: [], aiState: 'idle', aiMessage: '', aiSequence: 0, aiTimer: null, aiController: null,
   section: 'sources', draft: null, baseline: '', forcedPassword: false, loading: false, accountDirty: false,
+  users: null, serverInfo: null,
   sections: [
     ['display', '作品详情显示', 'grid'],
     ['sources', '书库来源', 'folder'], ['categories', '栏目管理', 'grid'],
@@ -54,6 +55,7 @@ const systemSettings = {
     app.state.progressCache = {}; app.state.comics = []; app.state.lastComicsLoadTime = 0;
     document.body.classList.toggle('reader-account', account.role === 'reader');
     const info = await fetch('/api/server').then(r => r.json());
+    this.serverInfo = info;
     app.serverOffset = Date.parse(info.serverTime) - Date.now();
     if (account.mustChangePassword) {
       this.forcedPassword = true;
@@ -203,8 +205,33 @@ const systemSettings = {
       '<p class="system-note">监听与自动刮削可在“书库来源”中逐个设置。此处与书库工具栏的批量刮削均只处理开启自动刮削的来源。</p></div>';
   },
   resetAI() {
-    clearTimeout(this.aiTimer); this.aiController?.abort(); this.aiSequence++;
+    clearTimeout(this.aiTimer); this.aiTimer = null;
+    this.aiController?.abort(); this.aiController = null;
+    this.aiSequence++;
     this.aiModels = []; this.aiState = 'idle'; this.aiMessage = '';
+  },
+  reset() {
+    this.resetAI();
+    this.section = 'sources';
+    this.draft = null;
+    this.baseline = '';
+    this.forcedPassword = false;
+    this.loading = false;
+    this.accountDirty = false;
+    this.users = null;
+    this.serverInfo = null;
+    if (typeof document !== 'undefined') {
+      const menu = document.getElementById('system-source-menu');
+      if (menu?.open && typeof menu.close === 'function') {
+        try { menu.close(); } catch { /* ignore */ }
+      }
+      const message = document.getElementById('system-settings-message');
+      if (message) {
+        message.textContent = '';
+        message.hidden = true;
+        message.classList?.remove?.('error');
+      }
+    }
   },
   scheduleAI() {
     clearTimeout(this.aiTimer);
@@ -463,8 +490,15 @@ const systemSettings = {
     localStorage.setItem('token', result.token);
     app.disconnectRealtimeEvents();
     app.state.username = result.username;
+    if (result.id) app.state.userId = result.id;
     this.forcedPassword = false;
     if (app.state.role === 'reader') { await this.afterLogin(result); return; }
+    const info = this.serverInfo || await fetch('/api/server').then(r => r.json());
+    this.serverInfo = info;
+    if (info?.serverTime) app.serverOffset = Date.parse(info.serverTime) - Date.now();
+    if (typeof detailPreferences !== 'undefined') {
+      await detailPreferences.initialize(info, { ...result, id: result.id || app.state.userId || 'admin' });
+    }
     this.accept(await this.request('/api/settings'));
     this.section = this.draft.libraryConfirmed ? 'account' : 'sources';
     app.showPage('system-settings-page');

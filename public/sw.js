@@ -1,4 +1,4 @@
-const CACHE_NAME = 'readdeck-v2-detail';
+const CACHE_NAME = 'readdeck-v2-detail-4';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -14,6 +14,7 @@ const STATIC_ASSETS = [
   '/manifest.json',
   '/icon-192.svg'
 ];
+const STATIC_ASSET_SET = new Set(STATIC_ASSETS);
 
 // 安装：缓存静态资源
 self.addEventListener('install', (e) => {
@@ -45,38 +46,61 @@ self.addEventListener('fetch', (e) => {
 
   const url = new URL(e.request.url);
 
-  // API 请求始终走网络（保持鉴权逻辑）
-  if (url.pathname.startsWith('/api/')) {
+  // 非同源请求直接交回浏览器默认处理（不拦截、不缓存外部资源）
+  if (url.origin !== self.location.origin) return;
+
+  // API（含大小写变形）与健康检查请求始终走网络（保持鉴权与实时探活，绝不落盘缓存）
+  const lowerPath = url.pathname.toLowerCase();
+  if (lowerPath === '/api' || lowerPath.startsWith('/api/') || lowerPath === '/health') {
     e.respondWith(fetch(e.request));
     return;
   }
+
+  const offlineResponse = () => new Response('Offline', {
+    status: 503,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+  });
 
   // 页面导航：优先拿最新 HTML，失败再读缓存
   if (e.request.mode === 'navigate') {
     e.respondWith(
       fetch(e.request).then(response => {
-        if (response && response.status === 200) {
+        const contentType = response?.headers?.get('content-type') || '';
+        if (response && response.status === 200 && contentType.includes('text/html')) {
           const clone = response.clone();
           caches.open(CACHE_NAME).then(cache => cache.put('/index.html', clone));
         }
         return response;
-      }).catch(() => caches.match('/index.html'))
+      }).catch(async () => {
+        const cached = await caches.match('/index.html', { ignoreSearch: true });
+        return cached || offlineResponse();
+      })
     );
     return;
   }
 
-  // 其他静态资源：缓存优先 + 后台更新
+  // 非显式白名单路径一律直连网络且绝不写入缓存，防止未知路径或含凭据响应跨会话残留
+  if (!STATIC_ASSET_SET.has(url.pathname)) {
+    e.respondWith(fetch(e.request).catch(() => offlineResponse()));
+    return;
+  }
+
+  // 白名单静态资源：先精确匹配完整 URL（保留 ?v= 版本参数），仅在离线且精确缺失时回退 ignoreSearch 预缓存
   e.respondWith(
-    caches.match(e.request).then(cached => {
+    caches.match(e.request).then(exactCached => {
       const networkFetch = fetch(e.request).then(response => {
-        if (response && response.status === 200) {
+        if (response && response.status === 200 && response.type !== 'opaque' && response.type !== 'error') {
           const clone = response.clone();
           caches.open(CACHE_NAME).then(cache => cache.put(e.request, clone));
         }
         return response;
-      }).catch(() => cached);
+      }).catch(async () => {
+        if (exactCached) return exactCached;
+        const fallbackCached = await caches.match(e.request, { ignoreSearch: true });
+        return fallbackCached || offlineResponse();
+      });
 
-      return cached || networkFetch;
+      return exactCached || networkFetch;
     })
   );
 });
